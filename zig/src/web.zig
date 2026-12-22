@@ -9,6 +9,12 @@
 //!
 //! Routes:
 //!   GET  /api/status    status JSON (same as the socket's `status`)
+//!   GET  /api/np        one line of text for chat bots:
+//!                       "▶ Battery — Metallica (Master Of Puppets) [1:02/5:12]"
+//!   GET  /api/events    Server-Sent Events: an `event: status` with the status
+//!                       JSON on connect and whenever anything but the play
+//!                       position changes (new track, pause, volume, ...);
+//!                       a `: ping` comment every 15 s
 //!   GET  /api/channels  JSON array of channels, SomaFM's default order
 //!   GET  /api/library   {"root","files":[{path,title,artist,album,track}],"scanning"}
 //!   GET  /api/cover?file=<path>  cover art for a library file (embedded or
@@ -99,6 +105,104 @@ const html_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "text/html; charset=utf-8" },
 };
 
+const Status = struct {
+    playing: bool = false,
+    connecting: bool = false,
+    paused: bool = false,
+    source: []const u8 = "",
+    channel: []const u8 = "",
+    track: []const u8 = "",
+    file: []const u8 = "",
+    title: []const u8 = "",
+    artist: []const u8 = "",
+    album: []const u8 = "",
+    position_ms: u64 = 0,
+    duration_ms: u64 = 0,
+    volume: u8 = 0,
+};
+
+/// Human one-liner for the current status JSON (see /api/np).
+fn nowPlayingLine(out: []u8, json: []const u8) []const u8 {
+    var fba_buf: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const parsed = std.json.parseFromSlice(Status, fba.allocator(), json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return "soma is starting up";
+    const st = parsed.value;
+    var w = std.Io.Writer.fixed(out);
+    if (!st.playing and !st.connecting) {
+        w.writeAll("⏹ Nothing playing") catch {};
+    } else if (std.mem.eql(u8, st.source, "radio")) {
+        if (st.track.len > 0) {
+            w.print("{s} {s} — {s}", .{ if (st.paused) "⏸" else "📻", st.track, st.channel }) catch {};
+        } else {
+            w.print("📻 Tuning in: {s}", .{st.channel}) catch {};
+        }
+    } else {
+        const name = if (st.title.len > 0) st.title else st.file[if (std.mem.lastIndexOfScalar(u8, st.file, '/')) |i| i + 1 else 0..];
+        w.print("{s} {s}", .{ if (st.paused) "⏸" else "▶", name }) catch {};
+        if (st.artist.len > 0) w.print(" — {s}", .{st.artist}) catch {};
+        if (st.album.len > 0) w.print(" ({s})", .{st.album}) catch {};
+        if (st.duration_ms > 0) w.print(" [{d}:{d:0>2}/{d}:{d:0>2}]", .{
+            st.position_ms / 60000,  st.position_ms / 1000 % 60,
+            st.duration_ms / 60000, st.duration_ms / 1000 % 60,
+        }) catch {};
+    }
+    return w.buffered();
+}
+
+/// Status JSON without the ever-changing "position_ms" field, for change
+/// detection.
+fn withoutPosition(json: []const u8) [2]([]const u8) {
+    const key = "\"position_ms\":";
+    const i = std.mem.indexOf(u8, json, key) orelse return .{ json, "" };
+    const rest = json[i + key.len ..];
+    const j = std.mem.indexOfAny(u8, rest, ",}") orelse return .{ json, "" };
+    return .{ json[0..i], rest[j..] };
+}
+
+fn events(ctx: *Ctx, req: *std.http.Server.Request) !void {
+    var sbuf: [4096]u8 = undefined;
+    var body = try req.respondStreaming(&sbuf, .{ .respond_options = .{
+        .keep_alive = false,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-store" },
+            .{ .name = "x-accel-buffering", .value = "no" },
+        },
+    } });
+    const w = &body.writer;
+    var last: [2048]u8 = undefined;
+    var last_len: usize = std.math.maxInt(usize);
+    var quiet_ticks: u32 = 0;
+    while (true) {
+        var buf: [2048]u8 = undefined;
+        const snap = ctx.server.statusSnapshot(&buf);
+        if (snap.len > 0) {
+            const parts = withoutPosition(snap);
+            var key_buf: [2048]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "{s}{s}", .{ parts[0], parts[1] }) catch snap;
+            if (last_len != key.len or !std.mem.eql(u8, last[0..key.len], key)) {
+                @memcpy(last[0..key.len], key);
+                last_len = key.len;
+                try w.print("event: status\ndata: {s}\n\n", .{snap});
+                try w.flush(); // drain our buffer into a chunk
+                try body.flush(); // and the chunk onto the socket
+                quiet_ticks = 0;
+            }
+        }
+        quiet_ticks += 1;
+        if (quiet_ticks >= 30) { // ~15 s: keep proxies / clients from timing out
+            try w.writeAll(": ping\n\n");
+            try w.flush();
+            try body.flush();
+            quiet_ticks = 0;
+        }
+        std.Io.sleep(ctx.io, .fromMilliseconds(500), .awake) catch {};
+    }
+}
+
 fn notFound(req: *std.http.Server.Request) !void {
     return req.respond("not found\n", .{ .status = .not_found, .extra_headers = &text_headers });
 }
@@ -113,6 +217,15 @@ fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
         const snap = ctx.server.statusSnapshot(&buf);
         return req.respond(if (snap.len == 0) "{}" else snap, .{ .extra_headers = &json_headers });
     }
+
+    if (std.mem.eql(u8, path, "/api/np")) {
+        var buf: [2048]u8 = undefined;
+        var out: [1024]u8 = undefined;
+        const line = nowPlayingLine(&out, ctx.server.statusSnapshot(&buf));
+        return req.respond(line, .{ .extra_headers = &text_headers });
+    }
+
+    if (std.mem.eql(u8, path, "/api/events")) return events(ctx, req);
 
     if (std.mem.eql(u8, path, "/api/channels")) {
         const body = ctx.server.channelsSnapshot(ctx.alloc) catch
