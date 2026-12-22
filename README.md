@@ -64,8 +64,41 @@ curl -d 'file Artist/Album' http://pi.local:6680/api/cmd
 curl http://pi.local:6680/api/status
 ```
 
-HTTP API: `GET /api/status`, `GET /api/channels`, `GET /api/library`,
-`POST /api/cmd`.
+HTTP API (no auth; meant for your own network):
+
+| | |
+|---|---|
+| `GET /api/status` | status JSON: playing, source, channel, track, title/artist/album, position, volume, … |
+| `GET /api/np` | one line for chat: `▶ Battery — Metallica (Master Of Puppets) [1:02/5:12]` |
+| `GET /api/events` | Server-Sent Events: the status JSON on connect and on every change except the play position |
+| `GET /api/channels` | SomaFM channels |
+| `GET /api/library` | `{root, files: [{path, title, artist, album, track}], scanning}` |
+| `GET /api/cover?file=<path>` | cover art for a library file |
+| `POST /api/cmd` | body is one command line (above); `ok` or 400 `err …` |
+
+```sh
+curl -N http://pi.local:6680/api/events   # watch changes live
+```
+
+## IRC bot
+
+`deploy/ircbot/soma-ircbot.py` (Python standard library only) joins your IRC
+server and takes `!np`, `!play <search>` (channels and library; accents and
+case don't matter), `!album <search>`, `!pause`, `!stop`, `!next`, `!prev`,
+`!vol [n|+n|-n]`, `!mute` and `!help`. It also announces each new track.
+
+On the Pi, `deploy.sh` installs it as `soma-ircbot@<user>`. It starts once
+`/etc/default/soma-ircbot` sets `IRC_SERVER`:
+
+```sh
+IRC_SERVER=irc.lan
+IRC_CHANNELS=#music
+IRC_NICK=soma
+# IRC_TLS=1  IRC_TLS_VERIFY=0  IRC_PORT=6697  IRC_PASSWORD=…  IRC_ANNOUNCE=0
+```
+
+Then `sudo systemctl enable --now soma-ircbot@pi`. The bot can also run on
+any other machine: set `SOMA_URL=http://<pi>:6680`.
 
 ## Raspberry Pi Zero 2 W
 

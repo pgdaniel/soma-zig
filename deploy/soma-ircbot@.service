@@ -1,0 +1,17 @@
+# IRC bot for soma. Configure it in /etc/default/soma-ircbot (IRC_SERVER is
+# required; see deploy/ircbot/soma-ircbot.py), then:
+#   systemctl enable --now soma-ircbot@pi
+[Unit]
+Description=soma IRC bot (%i)
+Wants=network-online.target
+After=network-online.target soma@%i.service
+
+[Service]
+User=%i
+ExecStart=/usr/bin/python3 /usr/local/lib/soma/soma-ircbot.py
+EnvironmentFile=/etc/default/soma-ircbot
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

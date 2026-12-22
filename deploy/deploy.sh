@@ -38,13 +38,16 @@ fi
 
 echo "==> installing on $host (service user: $svc_user)"
 scp -q "$out/bin/soma" "$root/deploy/soma@.service" "$root/deploy/soma-display@.service" \
-  "$root/deploy/display/soma-display.py" "$host:/tmp/"
+  "$root/deploy/display/soma-display.py" "$root/deploy/soma-ircbot@.service" \
+  "$root/deploy/ircbot/soma-ircbot.py" "$host:/tmp/"
 ssh -t "$host" "set -e
   sudo install -m 755 /tmp/soma /usr/local/bin/soma
   sudo install -m 644 /tmp/soma@.service /etc/systemd/system/soma@.service
   sudo install -D -m 755 /tmp/soma-display.py /usr/local/lib/soma/soma-display.py
   sudo install -m 644 /tmp/soma-display@.service /etc/systemd/system/soma-display@.service
-  rm -f /tmp/soma /tmp/soma@.service /tmp/soma-display.py /tmp/soma-display@.service
+  sudo install -m 755 /tmp/soma-ircbot.py /usr/local/lib/soma/soma-ircbot.py
+  sudo install -m 644 /tmp/soma-ircbot@.service /etc/systemd/system/soma-ircbot@.service
+  rm -f /tmp/soma /tmp/soma@.service /tmp/soma-display.py /tmp/soma-display@.service /tmp/soma-ircbot.py /tmp/soma-ircbot@.service
   sudo -u '$svc_user' mkdir -p ~$svc_user/Music
   sudo systemctl daemon-reload
   sudo systemctl enable soma@$svc_user >/dev/null
@@ -53,6 +56,12 @@ ssh -t "$host" "set -e
     sudo systemctl enable soma-display@$svc_user >/dev/null
     sudo systemctl restart soma-display@$svc_user
     echo 'display service: on'
+  fi
+  # The IRC bot runs once it's configured (IRC_SERVER in /etc/default/soma-ircbot).
+  if grep -qs '^IRC_SERVER=.' /etc/default/soma-ircbot; then
+    sudo systemctl enable soma-ircbot@$svc_user >/dev/null
+    sudo systemctl restart soma-ircbot@$svc_user
+    echo 'irc bot: on'
   fi
   sleep 2
   systemctl --no-pager --lines=5 status soma@$svc_user || true"
