@@ -10,13 +10,15 @@
 #
 # Env: TARGET (default aarch64-linux-gnu.2.36: bookworm or newer, 64-bit OS;
 #      use arm-linux-gnueabihf.2.36 for 32-bit Raspberry Pi OS),
-#      CPU (default cortex_a53), SKIP_WEB=1 to reuse web/dist.
+#      CPU (default cortex_a53-aes-sha2: the Pi's BCM2710/RP3A0 lacks the
+#      optional ARMv8 crypto extensions that zig's cortex_a53 model assumes,
+#      and std.crypto (TLS) would die with SIGILL), SKIP_WEB=1 to reuse web/dist.
 set -euo pipefail
 
 host=${1:?usage: deploy/deploy.sh <ssh-host> [service-user]}
 svc_user=${2:-}
 target=${TARGET:-aarch64-linux-gnu.2.36}
-cpu=${CPU:-cortex_a53}
+cpu=${CPU:-cortex_a53-aes-sha2}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/zig/zig-out/pi
 
