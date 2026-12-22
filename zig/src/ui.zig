@@ -3,12 +3,20 @@ const tui = @import("tui.zig");
 const channels_mod = @import("channels.zig");
 const player_mod = @import("player.zig");
 const visualizer = @import("visualizer.zig");
+const ipc = @import("ipc.zig");
+const library = @import("library.zig");
 
 const Channel = channels_mod.Channel;
 const Player = player_mod.Player;
 
 const HEADER_H = 4;
 const INFO_H = 8;
+
+const SortMode = enum {
+    default,
+    listeners,
+    genre,
+};
 
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -24,41 +32,73 @@ pub const App = struct {
     scroll: usize = 0,
     playing_idx: ?usize = null,
     volume: u8 = 80,
+    sort_mode: SortMode = .default,
 
     viz: ?visualizer.Visualizer = null,
     last_viz_ms: i64 = 0,
+    fullscreen_viz: bool = false,
+
+    ipc: ipc.Server,
+    /// No terminal: skip the TUI entirely and only take commands from the
+    /// socket / MQTT / HTTP front ends (e.g. under systemd on a Pi).
+    headless: bool = false,
+    pre_mute_volume: ?u8 = null,
 
     status_buf: [256]u8 = undefined,
     status_len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io) !*App {
+    /// Local music: the library, and the play queue (relative paths, owned
+    /// by `allocator`) built from it. queue_idx is the current track while
+    /// playing_file is set.
+    library: library.Library,
+    queue: std.ArrayList([]const u8) = .empty,
+    queue_idx: usize = 0,
+    playing_file: bool = false,
+    /// Tags of the current local track (strings point into cur_tags_buf).
+    cur_tags: library.Tags = .{},
+    cur_tags_buf: [768]u8 = undefined,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, headless: bool) !*App {
         const self = try allocator.create(App);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .term = try tui.Term.init(allocator),
+            .headless = headless,
+            .term = if (headless) undefined else try tui.Term.init(allocator),
             .player = try Player.init(allocator, io),
             .client = .{ .allocator = allocator, .io = io },
             .channel_arena = std.heap.ArenaAllocator.init(allocator),
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
+            .ipc = .{ .alloc = allocator, .headless = headless },
+            .library = .init(allocator, io),
         };
         self.setStatus("Loading SomaFM channels...");
+        self.ipc.lib = &self.library;
+        self.library.rescan();
+        self.ipc.start(allocator, io) catch {};
         return self;
     }
 
     pub fn deinit(self: *App) void {
+        self.ipc.shutdown();
         self.player.deinit();
+        self.clearQueue();
+        self.queue.deinit(self.allocator);
         if (self.viz) |*v| v.deinit(self.allocator);
         self.client.deinit();
         self.channel_arena.deinit();
         self.frame_arena.deinit();
-        self.term.deinit();
+        if (!self.headless) self.term.deinit();
         self.allocator.destroy(self);
     }
 
     pub fn run(self: *App) !void {
+        if (self.headless) return self.runHeadless();
         self.draw();
         self.loadChannels();
+
+        var ipc_cmds: std.ArrayList(ipc.Command) = .empty;
+        defer ipc_cmds.deinit(self.allocator);
 
         while (true) {
             if (self.term.pollKey(40)) |key| {
@@ -72,15 +112,27 @@ pub const App = struct {
                         '+', '=' => self.adjustVolume(5),
                         '-', '_' => self.adjustVolume(-5),
                         'v', 'V' => self.cycleViz(),
+                        'f', 'F' => self.toggleFullscreenViz(),
+                        'l', 'L' => self.sortByListeners(),
+                        'g', 'G' => self.sortByGenre(),
                         else => {},
                     },
                     .up => self.moveSelection(-1),
                     .down => self.moveSelection(1),
                     .enter, .space => self.playSelected(),
+                    .escape => if (self.fullscreen_viz) self.toggleFullscreenViz(),
                     else => {},
                 }
                 self.draw();
             }
+            self.ipc.drain(&ipc_cmds);
+            if (ipc_cmds.items.len > 0) {
+                for (ipc_cmds.items) |cmd| self.applyCommand(cmd);
+                ipc_cmds.clearRetainingCapacity();
+                self.draw();
+            }
+            if (self.checkTrackFinished()) self.draw();
+            self.publishStatus();
             const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
             if (now - self.last_viz_ms >= 80) {
                 self.last_viz_ms = now;
@@ -89,6 +141,223 @@ pub const App = struct {
         }
 
         self.player.stop();
+    }
+
+    /// Main loop without a terminal: apply queued commands and keep the
+    /// status snapshot fresh. Runs until the process is killed.
+    fn runHeadless(self: *App) !void {
+        std.debug.print("soma: running headless\n", .{});
+        self.publishStatus();
+        self.loadChannels();
+        if (self.channels.len == 0) {
+            // Network may not be up yet at boot; keep retrying.
+            while (self.channels.len == 0) {
+                std.debug.print("soma: {s}; retrying in 5s\n", .{self.status_buf[0..self.status_len]});
+                std.Io.sleep(self.io, .fromSeconds(5), .awake) catch {};
+                self.loadChannels();
+            }
+        }
+        std.debug.print("soma: {d} channels loaded\n", .{self.channels.len});
+
+        var ipc_cmds: std.ArrayList(ipc.Command) = .empty;
+        defer ipc_cmds.deinit(self.allocator);
+        while (true) {
+            self.ipc.drain(&ipc_cmds);
+            for (ipc_cmds.items) |cmd| self.applyCommand(cmd);
+            ipc_cmds.clearRetainingCapacity();
+            _ = self.checkTrackFinished();
+            self.publishStatus();
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch {};
+        }
+    }
+
+    // --------------------------------------------------------------
+    // IPC (see ipc.zig for the wire protocol)
+    // --------------------------------------------------------------
+    fn applyCommand(self: *App, cmd: ipc.Command) void {
+        switch (cmd) {
+            .vol_set => |v| {
+                self.volume = v;
+                self.player.setVolume(v);
+                self.pre_mute_volume = null;
+                var buf: [256]u8 = undefined;
+                self.setStatus(std.fmt.bufPrint(&buf, "Volume: {d}%", .{self.volume}) catch "Volume");
+            },
+            .vol_adj => |d| self.adjustVolume(d),
+            .mute_toggle => {
+                if (self.pre_mute_volume) |prev| {
+                    self.volume = prev;
+                    self.pre_mute_volume = null;
+                } else {
+                    self.pre_mute_volume = self.volume;
+                    self.volume = 0;
+                }
+                self.player.setVolume(self.volume);
+                self.setStatus(if (self.pre_mute_volume == null) "Unmuted" else "Muted");
+            },
+            .play_selected => self.playSelected(),
+            .play_id => |pid| {
+                const id = pid.buf[0..pid.len];
+                for (self.channels, 0..) |ch, i| {
+                    if (std.mem.eql(u8, ch.id, id)) {
+                        self.selected = i;
+                        self.playSelected();
+                        return;
+                    }
+                }
+                self.setStatus("Unknown channel id");
+            },
+            .stop => self.stopPlayback(),
+            .toggle => {
+                var ct: [128]u8 = undefined;
+                var tr: [256]u8 = undefined;
+                var msg: [256]u8 = undefined;
+                const snap = self.player.snapshot(&ct, &tr, &msg);
+                if (snap.playing or snap.connecting) self.stopPlayback() else self.playSelected();
+            },
+            .move => |d| self.moveSelection(d),
+            .surf => |d| {
+                self.moveSelection(d);
+                self.playSelected();
+            },
+            .viz_next => self.cycleViz(),
+            .file => |p| self.playLibrary(p.buf[0..p.len]),
+            .pause_toggle => {
+                const paused = !self.player.isPaused();
+                self.player.setPaused(paused);
+                self.setStatus(if (paused) "Paused" else "Resumed");
+            },
+            .track => |d| self.skipTrack(d),
+            .seek_s => |sec| self.player.seek(@as(u64, sec) * 1000),
+            .rescan => {
+                self.library.rescan();
+                self.setStatus("Rescanning music library");
+            },
+        }
+    }
+
+    // --------------------------------------------------------------
+    // Local music
+    // --------------------------------------------------------------
+    fn clearQueue(self: *App) void {
+        for (self.queue.items) |p| self.allocator.free(p);
+        self.queue.clearRetainingCapacity();
+        self.queue_idx = 0;
+    }
+
+    /// Queue `rel` (a file: its folder from there; a folder: everything in
+    /// it) and start playing.
+    fn playLibrary(self: *App, rel: []const u8) void {
+        const q = (self.library.queueFor(self.allocator, rel) catch null) orelse {
+            self.setStatus("Not in music library");
+            return;
+        };
+        self.clearQueue();
+        self.queue.appendSlice(self.allocator, q.items) catch {};
+        self.allocator.free(q.items);
+        self.playQueueAt(q.start);
+    }
+
+    fn playQueueAt(self: *App, idx: usize) void {
+        if (idx >= self.queue.items.len) return;
+        self.queue_idx = idx;
+        const rel = self.queue.items[idx];
+        var path_buf: [2048]u8 = undefined;
+        const abs = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.library.root, rel }) catch {
+            self.setStatus("Path too long");
+            return;
+        };
+        const base = rel[if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| i + 1 else 0..];
+        self.cur_tags = self.library.lookup(rel, &self.cur_tags_buf) orelse .{};
+        const shown = if (self.cur_tags.title.len > 0) self.cur_tags.title else base;
+        self.player.play(abs, shown) catch {
+            self.setStatus("Playback error");
+            return;
+        };
+        self.playing_idx = null;
+        self.playing_file = true;
+        var buf: [256]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "Playing: {s}", .{shown}) catch "Playing");
+    }
+
+    fn skipTrack(self: *App, delta: i32) void {
+        if (!self.playing_file or self.queue.items.len == 0) return;
+        const n: i64 = @intCast(self.queue.items.len);
+        const next = @as(i64, @intCast(self.queue_idx)) + delta;
+        if (next < 0 or next >= n) return;
+        self.playQueueAt(@intCast(next));
+    }
+
+    /// Advance the queue when a local track plays out. True if it did anything.
+    fn checkTrackFinished(self: *App) bool {
+        if (!self.player.takeFinished()) return false;
+        if (!self.playing_file) return false;
+        if (self.queue_idx + 1 < self.queue.items.len) {
+            self.playQueueAt(self.queue_idx + 1);
+        } else {
+            self.playing_file = false;
+            self.player.stop();
+            self.setStatus("End of queue");
+        }
+        return true;
+    }
+
+    /// Publishes the one-line JSON status snapshot the IPC thread serves.
+    fn publishStatus(self: *App) void {
+        var ct: [128]u8 = undefined;
+        var tr: [256]u8 = undefined;
+        var msg: [256]u8 = undefined;
+        const snap = self.player.snapshot(&ct, &tr, &msg);
+        const channel: []const u8 = if (self.playing_idx) |pi| self.channels[pi].title else "";
+        const channel_id: []const u8 = if (self.playing_idx) |pi| self.channels[pi].id else "";
+        const file: []const u8 = if (self.playing_file and self.queue_idx < self.queue.items.len) self.queue.items[self.queue_idx] else "";
+        const source: []const u8 = if (self.playing_file) "file" else if (self.playing_idx != null) "radio" else "";
+
+        var buf: [2048]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.writeAll("{\"playing\":") catch return;
+        w.writeAll(if (snap.playing) "true" else "false") catch return;
+        w.writeAll(",\"connecting\":") catch return;
+        w.writeAll(if (snap.connecting) "true" else "false") catch return;
+        w.writeAll(",\"channel\":\"") catch return;
+        writeJsonEscaped(&w, channel) catch return;
+        w.writeAll("\",\"channel_id\":\"") catch return;
+        writeJsonEscaped(&w, channel_id) catch return;
+        w.writeAll("\",\"track\":\"") catch return;
+        writeJsonEscaped(&w, snap.track) catch return;
+        w.print("\",\"volume\":{d},\"paused\":{},\"source\":\"{s}\",\"file\":", .{ self.volume, snap.paused, source }) catch return;
+        library.writeJsonString(&w, file) catch return;
+        const t: library.Tags = if (self.playing_file) self.cur_tags else .{};
+        w.writeAll(",\"title\":") catch return;
+        library.writeJsonString(&w, t.title) catch return;
+        w.writeAll(",\"artist\":") catch return;
+        library.writeJsonString(&w, t.artist) catch return;
+        w.writeAll(",\"album\":") catch return;
+        library.writeJsonString(&w, t.album) catch return;
+        w.print(",\"position_ms\":{d},\"duration_ms\":{d},\"queue_pos\":{d},\"queue_len\":{d},\"message\":", .{
+            snap.position_ms,                             snap.duration_ms,
+            if (self.playing_file) self.queue_idx else 0, if (self.playing_file) self.queue.items.len else 0,
+        }) catch return;
+        library.writeJsonString(&w, if (snap.message.len > 0) snap.message else self.status_buf[0..self.status_len]) catch return;
+        w.writeAll("}") catch return;
+        self.ipc.publishStatus(w.buffered());
+    }
+
+    fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) !void {
+        for (s) |ch| {
+            switch (ch) {
+                '"', '\\' => {
+                    try w.writeByte('\\');
+                    try w.writeByte(ch);
+                },
+                '\n' => try w.writeAll("\\n"),
+                else => {
+                    if (ch < 0x20) {
+                        try w.print("\\u{x:0>4}", .{ch});
+                    } else try w.writeByte(ch);
+                },
+            }
+        }
     }
 
     // --------------------------------------------------------------
@@ -102,11 +371,39 @@ pub const App = struct {
             return;
         };
         self.channels = chans;
+        self.publishChannels();
         var buf: [256]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&buf, "{d} channels loaded", .{chans.len}) catch "Channels loaded");
         self.selected = 0;
         self.scroll = 0;
         self.draw();
+    }
+
+    /// Hand the channel list (as JSON) to the web server.
+    fn publishChannels(self: *App) void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        w.writeByte('[') catch return;
+        for (self.channels, 0..) |ch, i| {
+            if (i > 0) w.writeByte(',') catch return;
+            const fields = [_]struct { []const u8, []const u8 }{
+                .{ "id", ch.id },                 .{ "title", ch.title },
+                .{ "description", ch.description }, .{ "genre", ch.genre },
+                .{ "dj", ch.dj },                 .{ "listeners", ch.listeners },
+                .{ "last_playing", ch.last_playing }, .{ "image", ch.image },
+            };
+            w.writeByte('{') catch return;
+            for (fields, 0..) |f, j| {
+                if (j > 0) w.writeByte(',') catch return;
+                library.writeJsonString(w, f[0]) catch return;
+                w.writeByte(':') catch return;
+                library.writeJsonString(w, f[1]) catch return;
+            }
+            w.writeByte('}') catch return;
+        }
+        w.writeByte(']') catch return;
+        self.ipc.publishChannels(out.written());
     }
 
     fn moveSelection(self: *App, delta: i32) void {
@@ -132,16 +429,12 @@ pub const App = struct {
         var buf: [256]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&buf, "Tuning in: {s}", .{ch.title}) catch "Tuning in...");
         self.playing_idx = self.selected;
+        self.playing_file = false;
         self.player.play(ch.urls[0], ch.title) catch {
             self.setStatus("Playback error");
             return;
         };
-        // Fresh visualizer with a random pattern, like the JS version.
         if (self.viz) |*v| {
-            var seed: u64 = undefined;
-            std.Io.random(self.io, std.mem.asBytes(&seed));
-            var rng = std.Random.DefaultPrng.init(seed);
-            v.pattern = visualizer.Pattern.random(rng.random());
             v.reset();
         }
         self.setStatus(std.fmt.bufPrint(&buf, "Now playing: {s}", .{ch.title}) catch "Now playing");
@@ -150,6 +443,7 @@ pub const App = struct {
     fn stopPlayback(self: *App) void {
         self.player.stop();
         self.playing_idx = null;
+        self.playing_file = false;
         self.setStatus("Stopped");
     }
 
@@ -174,6 +468,64 @@ pub const App = struct {
         }
     }
 
+    fn toggleFullscreenViz(self: *App) void {
+        self.fullscreen_viz = !self.fullscreen_viz;
+        self.setStatus(if (self.fullscreen_viz) "Fullscreen visualizer" else "Normal view");
+    }
+
+    fn sortByListeners(self: *App) void {
+        if (self.channels.len == 0) return;
+        const playing_id = if (self.playing_idx) |idx| self.channels[idx].id else null;
+        const selected_id = self.channels[self.selected].id;
+        
+        std.mem.sort(Channel, self.channels, {}, struct {
+            fn lessThan(ctx: void, a: Channel, b: Channel) bool {
+                _ = ctx;
+                const a_num = std.fmt.parseInt(u32, a.listeners, 10) catch 0;
+                const b_num = std.fmt.parseInt(u32, b.listeners, 10) catch 0;
+                return a_num > b_num;
+            }
+        }.lessThan);
+        
+        self.updateIndicesAfterSort(playing_id, selected_id);
+        self.sort_mode = .listeners;
+        var buf: [256]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "Sorted by listeners", .{}) catch "Sorted by listeners");
+    }
+
+    fn sortByGenre(self: *App) void {
+        if (self.channels.len == 0) return;
+        const playing_id = if (self.playing_idx) |idx| self.channels[idx].id else null;
+        const selected_id = self.channels[self.selected].id;
+        
+        std.mem.sort(Channel, self.channels, {}, struct {
+            fn lessThan(ctx: void, a: Channel, b: Channel) bool {
+                _ = ctx;
+                return std.ascii.lessThanIgnoreCase(a.genre, b.genre);
+            }
+        }.lessThan);
+        
+        self.updateIndicesAfterSort(playing_id, selected_id);
+        self.sort_mode = .genre;
+        var buf: [256]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "Sorted by genre", .{}) catch "Sorted by genre");
+    }
+
+    fn updateIndicesAfterSort(self: *App, playing_id: ?[]const u8, selected_id: []const u8) void {
+        self.playing_idx = null;
+        for (self.channels, 0..) |ch, i| {
+            if (playing_id) |pid| {
+                if (std.mem.eql(u8, ch.id, pid)) {
+                    self.playing_idx = i;
+                }
+            }
+            if (std.mem.eql(u8, ch.id, selected_id)) {
+                self.selected = i;
+            }
+        }
+        self.scroll = 0;
+    }
+
     fn setStatus(self: *App, msg: []const u8) void {
         const n = @min(msg.len, self.status_buf.len);
         @memcpy(self.status_buf[0..n], msg[0..n]);
@@ -184,6 +536,7 @@ pub const App = struct {
     // Layout
     // --------------------------------------------------------------
     fn listViewHeight(self: *App) usize {
+        if (self.headless) return 1;
         const s = self.term.size();
         const h: usize = if (s.rows > HEADER_H + 1) s.rows - HEADER_H - 1 else 1;
         return if (h > 2) h - 2 else 1;
@@ -233,9 +586,18 @@ pub const App = struct {
     // Drawing
     // --------------------------------------------------------------
     fn draw(self: *App) void {
-        const lay = self.layout();
+        if (self.headless) return;
         const term = &self.term;
         term.begin();
+        if (self.fullscreen_viz) {
+            const s = term.size();
+            term.clearRegion(1, 1, s.cols, s.rows);
+            self.drawVizFullscreen(s.rows, s.cols);
+            term.reset();
+            term.flush() catch {};
+            return;
+        }
+        const lay = self.layout();
         term.clearRegion(1, 1, lay.cols, lay.rows);
         self.drawHeader(lay);
         self.drawList(lay);
@@ -312,6 +674,28 @@ pub const App = struct {
         var msg: [256]u8 = undefined;
         const snap = self.player.snapshot(&ct, &tr, &msg);
 
+        if (self.playing_file and self.queue_idx < self.queue.items.len) {
+            const rel = self.queue.items[self.queue_idx];
+            const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+            var pos_buf: [64]u8 = undefined;
+            const pos = std.fmt.bufPrint(&pos_buf, "{d}:{d:0>2} / {d}:{d:0>2}{s}", .{
+                snap.position_ms / 60000,  snap.position_ms / 1000 % 60,
+                snap.duration_ms / 60000, snap.duration_ms / 1000 % 60,
+                if (snap.paused) "  (paused)" else "",
+            }) catch "";
+            var q_buf: [32]u8 = undefined;
+            const q = std.fmt.bufPrint(&q_buf, "{d} of {d}", .{ self.queue_idx + 1, self.queue.items.len }) catch "";
+            const t = self.cur_tags;
+            self.infoLine(row0 + 0, col0, inner_w, "Title:", ct[0..snap.channel_title.len], true);
+            self.infoLine(row0 + 1, col0, inner_w, if (t.artist.len > 0) "Artist:" else "Folder:", if (t.artist.len > 0) t.artist else if (slash) |i| rel[0..i] else "", false);
+            if (t.album.len > 0) self.infoLine(row0 + 4, col0, inner_w, "Album:", t.album, false);
+            self.infoLine(row0 + 2, col0, inner_w, "Time:", pos, false);
+            self.infoLine(row0 + 3, col0, inner_w, "Queue:", q, false);
+            var vb: [16]u8 = undefined;
+            self.infoLine(row0 + 5, col0, inner_w, "Volume:", std.fmt.bufPrint(&vb, "{d}%", .{self.volume}) catch "?", false);
+            return;
+        }
+
         // Decide which channel to show.
         var show_idx: ?usize = null;
         if ((snap.playing or snap.connecting) and self.playing_idx != null) {
@@ -366,7 +750,7 @@ pub const App = struct {
         const inner_w = if (lay.side_w > 2) lay.side_w - 2 else 1;
         const inner_h = if (lay.viz_h > 2) lay.viz_h - 2 else 1;
 
-        const bars = @max(8, @min(64, inner_w));
+        const bars = @max(8, inner_w);
         if (self.viz == null) {
             var seed: u64 = undefined;
             std.Io.random(self.io, std.mem.asBytes(&seed));
@@ -390,6 +774,36 @@ pub const App = struct {
         term.reset();
     }
 
+    /// Edge-to-edge visualizer: no border, no status row — the pattern
+    /// itself covers every row and column of the terminal.
+    fn drawVizFullscreen(self: *App, rows: usize, cols: usize) void {
+        const term = &self.term;
+
+        const bars = @max(8, cols);
+        const height = @max(1, rows);
+        if (self.viz == null) {
+            var seed: u64 = undefined;
+            std.Io.random(self.io, std.mem.asBytes(&seed));
+            self.viz = visualizer.Visualizer.init(self.allocator, bars, height, .waves, seed) catch return;
+        }
+        if (self.viz.?.bars != bars or self.viz.?.height != height) {
+            self.viz.?.resize(self.allocator, bars, height) catch return;
+        }
+
+        var window: [player_mod.VIZ_WINDOW]f32 = undefined;
+        const has_audio = self.player.vizWindow(&window);
+
+        _ = self.frame_arena.reset(.retain_capacity);
+        const alloc = self.frame_arena.allocator();
+        const lines = self.viz.?.render(alloc, if (has_audio) window[0..] else null, player_mod.SAMPLE_RATE) catch return;
+        for (lines, 0..) |line, i| {
+            if (i >= height) break;
+            term.moveTo(1 + i, 1);
+            term.text(line);
+        }
+        term.reset();
+    }
+
     fn drawStatus(self: *App, lay: Layout) void {
         const term = &self.term;
 
@@ -405,7 +819,7 @@ pub const App = struct {
         term.text(" ");
         term.textTrunc(status, lay.cols -| 45);
         term.text(" | ");
-        const hints = "↑↓nav Enter play s stop +/- vol v viz q quit";
+        const hints = "↑↓nav Enter play s stop +/- vol v viz f fullscreen l listeners g genre q quit";
         term.textTrunc(hints, lay.cols);
         // Fill the rest of the row.
         var i: usize = 1 + @min(status.len, lay.cols -| 45) + 3 + @min(hints.len, lay.cols);
