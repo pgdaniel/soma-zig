@@ -57,7 +57,32 @@ pub fn build(b: *std.Build) void {
             \\<p>API: <a href="/api/status">/api/status</a>, <a href="/api/channels">/api/channels</a>, <a href="/api/library">/api/library</a>, POST /api/cmd
         );
     }
-    const web_zig = web_files.add("web_assets.zig", "pub const index_html = @embedFile(\"index.html\");\n");
+    // Static files Vite copies from web/public into dist/ (app icons and the
+    // manifest for "Add to Home Screen"), embedded next to index.html.
+    const statics = [_]struct { []const u8, []const u8 }{
+        .{ "manifest.webmanifest", "application/manifest+json" },
+        .{ "apple-touch-icon.png", "image/png" },
+        .{ "icon-192.png", "image/png" },
+        .{ "icon-512.png", "image/png" },
+        .{ "favicon.png", "image/png" },
+    };
+    var assets_src: std.ArrayList(u8) = .empty;
+    assets_src.appendSlice(b.allocator, "pub const index_html = @embedFile(\"index.html\");\n" ++
+        "pub const File = struct { path: []const u8, mime: []const u8, data: []const u8 };\n" ++
+        "pub const files = [_]File{\n") catch @panic("OOM");
+    if (have_web) {
+        const dist_dir = std.fs.path.dirname(web_index) orelse ".";
+        for (statics) |f| {
+            const rel = b.fmt("{s}/{s}", .{ dist_dir, f[0] });
+            const exists = if (web_root.access(b.graph.io, rel, .{})) |_| true else |_| false;
+            if (!exists) continue;
+            const src: std.Build.LazyPath = if (web_abs) b.graph.cwdRelativePath(rel) else b.path(rel);
+            _ = web_files.addCopyFile(src, f[0]);
+            assets_src.appendSlice(b.allocator, b.fmt("    .{{ .path = \"/{s}\", .mime = \"{s}\", .data = @embedFile(\"{s}\") }},\n", .{ f[0], f[1], f[0] })) catch @panic("OOM");
+        }
+    }
+    assets_src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+    const web_zig = web_files.add("web_assets.zig", assets_src.items);
     mod.addImport("web_assets", b.createModule(.{ .root_source_file = web_zig }));
 
     const exe = b.addExecutable(.{

@@ -15,6 +15,7 @@
 //!                       cover.jpg/folder.jpg beside it), 404 if none
 //!   POST /api/cmd       body is one socket command line ("play groovesalad",
 //!                       "vol 40", "toggle", ...) → 200 "ok" / 400 "err ..."
+//!   GET  /manifest.webmanifest, /apple-touch-icon.png, /icon-*.png, /favicon.png
 //!   GET  anything else  the web UI (single-page app)
 //!
 //! No auth: anyone who can reach the port can control playback. Bind to
@@ -182,6 +183,12 @@ fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
 
     if (method != .GET and method != .HEAD) {
         return req.respond("err method not allowed\n", .{ .status = .method_not_allowed, .extra_headers = &text_headers });
+    }
+    for (web_assets.files) |f| {
+        if (std.mem.eql(u8, path, f.path)) return req.respond(f.data, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = f.mime },
+            .{ .name = "cache-control", .value = "max-age=86400" },
+        } });
     }
     return req.respond(web_assets.index_html, .{ .extra_headers = &html_headers });
 }
