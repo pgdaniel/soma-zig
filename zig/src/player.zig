@@ -578,8 +578,10 @@ pub const Player = struct {
         device_config.sampleRate = SAMPLE_RATE;
         device_config.dataCallback = audioCallback;
         device_config.pUserData = self;
-        if (c.ma_device_init(null, &device_config, &device) != c.MA_SUCCESS)
-            return error.DeviceInitFailed;
+        var context: c.ma_context = undefined;
+        if (c.ma_context_init(null, 0, null, &context) != c.MA_SUCCESS) return error.DeviceInitFailed;
+        defer _ = c.ma_context_uninit(&context);
+        try openDevice(&context, &device_config, &device);
         defer c.ma_device_uninit(&device);
 
         {
@@ -636,6 +638,47 @@ pub const Player = struct {
             }
             std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch {};
         }
+    }
+
+    /// Open a playback device: the one whose name contains $SOMA_AUDIO_DEVICE
+    /// (case-insensitive) if set, else the backend default, else the first
+    /// device that opens. The fallback matters on a headless Pi, where the
+    /// default can be a disconnected HDMI port (or a PipeWire session the
+    /// service can't reach) while a DAC sits idle.
+    fn openDevice(ctx: *c.ma_context, cfg: *c.ma_device_config, dev: *c.ma_device) !void {
+        var infos: [*c]c.ma_device_info = null;
+        var count: c.ma_uint32 = 0;
+        const have_list = c.ma_context_get_devices(ctx, &infos, &count, null, null) == c.MA_SUCCESS;
+
+        if (std.c.getenv("SOMA_AUDIO_DEVICE")) |want_z| {
+            const want = std.mem.sliceTo(want_z, 0);
+            if (want.len > 0 and have_list) {
+                for (infos[0..count]) |*info| {
+                    const name = std.mem.sliceTo(&info.name, 0);
+                    if (std.ascii.findIgnoreCase(name, want) == null) continue;
+                    cfg.playback.pDeviceID = &info.id;
+                    if (c.ma_device_init(ctx, cfg, dev) == c.MA_SUCCESS) return;
+                }
+                std.debug.print("soma: no audio device matching \"{s}\" would open; trying the default\n", .{want});
+            }
+        }
+
+        cfg.playback.pDeviceID = null;
+        if (c.ma_device_init(ctx, cfg, dev) == c.MA_SUCCESS) return;
+
+        if (have_list) {
+            for (infos[0..count]) |*info| {
+                // ALSA lists its "null" sink first; it opens fine and
+                // silently swallows everything (at full speed, too).
+                if (std.mem.startsWith(u8, std.mem.sliceTo(&info.name, 0), "Discard all samples")) continue;
+                cfg.playback.pDeviceID = &info.id;
+                if (c.ma_device_init(ctx, cfg, dev) == c.MA_SUCCESS) {
+                    std.debug.print("soma: default audio device failed; using \"{s}\"\n", .{std.mem.sliceTo(&info.name, 0)});
+                    return;
+                }
+            }
+        }
+        return error.DeviceInitFailed;
     }
 
     fn snapshotVolume(self: *Player) u8 {
