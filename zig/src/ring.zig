@@ -84,6 +84,16 @@ pub fn Ring(comptime T: type) type {
             return self.len;
         }
 
+        /// Drop everything buffered (e.g. after a seek).
+        pub fn clear(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.read_pos = 0;
+            self.write_pos = 0;
+            self.len = 0;
+            self.not_full.broadcast(self.io);
+        }
+
         /// Signal that no more data will ever be pushed.
         pub fn setEof(self: *Self) void {
             self.mutex.lockUncancelable(self.io);

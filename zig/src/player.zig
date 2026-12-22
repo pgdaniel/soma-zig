@@ -6,6 +6,7 @@ const c = @cImport({
     @cInclude("miniaudio.h");
 });
 
+const Atomic = std.atomic.Value;
 const ByteRing = ring_mod.Ring(u8);
 const PcmRing = ring_mod.Ring(f32);
 
@@ -53,8 +54,21 @@ pub const Player = struct {
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
 
-    source_url_buf: [512]u8 = undefined,
+    source_url_buf: [1024]u8 = undefined,
     source_url_len: usize = 0,
+    /// Source is a local file path (absolute), not a stream URL.
+    is_file: bool = false,
+
+    paused: bool = false,
+    /// Frames handed to the device since play()/seek: the playback position.
+    played_frames: Atomic(u64) = .init(0),
+    /// Total length of a local file in frames at SAMPLE_RATE (0 = unknown/live).
+    length_frames: Atomic(u64) = .init(0),
+    /// Pending seek target in frames, or maxInt for none. Set by the UI
+    /// thread, applied by the decoder thread (which owns the decoder).
+    seek_frames: Atomic(u64) = .init(std.math.maxInt(u64)),
+    /// Set once the source has played out to its end (not on stop/abort).
+    finished: Atomic(bool) = .init(false),
 
     /// Rewind cache for the decoder. dr_mp3 needs seekable input while it
     /// probes for the first frame during init, so every byte served is
@@ -72,6 +86,10 @@ pub const Player = struct {
         channel_title: []const u8,
         track: []const u8,
         message: []const u8,
+        paused: bool,
+        is_file: bool,
+        position_ms: u64,
+        duration_ms: u64,
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !*Player {
@@ -98,11 +116,12 @@ pub const Player = struct {
         self.allocator.destroy(self);
     }
 
-    /// Start streaming a channel. `source` may be a .pls playlist URL or a
-    /// direct stream URL. Returns immediately; progress is reported via the
-    /// shared state (see snapshot()).
+    /// Start playing. `source` may be a .pls playlist URL, a direct stream
+    /// URL, or an absolute path to a local audio file (mp3/flac/wav/ogg).
+    /// Returns immediately; progress is reported via the shared state (see
+    /// snapshot()).
     pub fn play(self: *Player, source: []const u8, channel_title: []const u8) !void {
-        if (source.len > self.source_url_buf.len) return error.UrlTooLong;
+        if (source.len >= self.source_url_buf.len) return error.UrlTooLong;
 
         // Allocate fresh rings first so a failure leaves the old state intact.
         var new_byte_ring = try ByteRing.init(self.allocator, BYTE_RING_CAP, self.io);
@@ -123,7 +142,13 @@ pub const Player = struct {
         self.viz_mutex.unlock(self.io);
 
         @memcpy(self.source_url_buf[0..source.len], source);
+        self.source_url_buf[source.len] = 0;
         self.source_url_len = source.len;
+        self.is_file = source.len > 0 and source[0] == '/';
+        self.played_frames.store(0, .release);
+        self.length_frames.store(0, .release);
+        self.seek_frames.store(std.math.maxInt(u64), .release);
+        self.finished.store(false, .release);
         self.setChannelTitle(channel_title);
         self.setTrack("");
 
@@ -135,10 +160,12 @@ pub const Player = struct {
         self.state_mutex.lockUncancelable(self.io);
         self.connecting = true;
         self.playing = false;
+        self.paused = false;
         self.state_mutex.unlock(self.io);
-        self.setMessage("Connecting...");
+        self.setMessage(if (self.is_file) "Opening..." else "Connecting...");
 
-        self.net_thread = try std.Thread.spawn(.{}, netThreadMain, .{self});
+        // Local files are read by miniaudio directly; no network thread.
+        if (!self.is_file) self.net_thread = try std.Thread.spawn(.{}, netThreadMain, .{self});
         self.dec_thread = try std.Thread.spawn(.{}, decThreadMain, .{self});
     }
 
@@ -156,7 +183,10 @@ pub const Player = struct {
         self.state_mutex.lockUncancelable(self.io);
         self.playing = false;
         self.connecting = false;
+        self.paused = false;
         self.state_mutex.unlock(self.io);
+        self.length_frames.store(0, .release);
+        self.played_frames.store(0, .release);
         // Otherwise the last stream's ICY track title lingers in snapshot()
         // (and so in the IPC status JSON) indefinitely after stopping,
         // reading as "still playing" to anything showing it — play() clears
@@ -174,6 +204,35 @@ pub const Player = struct {
         if (self.device) |dev| {
             _ = c.ma_device_set_master_volume(dev, gain);
         }
+    }
+
+    /// Pause/resume the output device (decoding stalls once the PCM ring is
+    /// full, so a paused stream just stops reading from the network).
+    pub fn setPaused(self: *Player, paused: bool) void {
+        self.device_mutex.lockUncancelable(self.io);
+        defer self.device_mutex.unlock(self.io);
+        const dev = self.device orelse return;
+        _ = if (paused) c.ma_device_stop(dev) else c.ma_device_start(dev);
+        self.state_mutex.lockUncancelable(self.io);
+        self.paused = paused;
+        self.state_mutex.unlock(self.io);
+    }
+
+    pub fn isPaused(self: *Player) bool {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        return self.paused;
+    }
+
+    /// Seek a local file to `ms` (ignored for streams).
+    pub fn seek(self: *Player, ms: u64) void {
+        if (!self.is_file) return;
+        self.seek_frames.store(ms * SAMPLE_RATE / 1000, .release);
+    }
+
+    /// True once (per play) when the source has played out to its end.
+    pub fn takeFinished(self: *Player) bool {
+        return self.finished.swap(false, .acq_rel);
     }
 
     pub fn snapshot(
@@ -194,6 +253,10 @@ pub const Player = struct {
             .channel_title = channel_title[0..self.channel_title_len],
             .track = track[0..self.track_len],
             .message = message[0..self.message_len],
+            .paused = self.paused,
+            .is_file = self.is_file,
+            .position_ms = self.played_frames.load(.acquire) * 1000 / SAMPLE_RATE,
+            .duration_ms = self.length_frames.load(.acquire) * 1000 / SAMPLE_RATE,
         };
     }
 
@@ -429,6 +492,7 @@ pub const Player = struct {
         const out: [*]f32 = @ptrCast(@alignCast(output.?));
         const n = self.pcm_ring.popTry(out[0..total]);
         if (n < total) @memset(out[n..total], 0); // underrun: silence
+        _ = self.played_frames.fetchAdd(n / CHANNELS, .monotonic);
         self.captureViz(out[0..total]);
     }
 
@@ -482,17 +546,32 @@ pub const Player = struct {
     fn decRun(self: *Player) !void {
         var decoder: c.ma_decoder = undefined;
         var decoder_config = c.ma_decoder_config_init(c.ma_format_f32, CHANNELS, SAMPLE_RATE);
-        // Skip trial-and-error backend probing (which would consume stream
-        // bytes and require a working seek to rewind): we know it's MP3.
-        decoder_config.encodingFormat = c.ma_encoding_format_mp3;
-        // Pulls (blocking) from byte_ring until it has sniffed a valid format.
-        const dec_res = c.ma_decoder_init(readProc, seekProc, self, &decoder_config, &decoder);
+        const dec_res = if (self.is_file) blk: {
+            // miniaudio picks the codec from the extension, falling back to
+            // probing; the file is seekable so that's cheap.
+            const path: [*:0]const u8 = @ptrCast(&self.source_url_buf);
+            break :blk c.ma_decoder_init_file(path, &decoder_config, &decoder);
+        } else blk: {
+            // Skip trial-and-error backend probing (which would consume stream
+            // bytes and require a working seek to rewind): we know it's MP3.
+            decoder_config.encodingFormat = c.ma_encoding_format_mp3;
+            // Pulls (blocking) from byte_ring until it has sniffed a valid format.
+            break :blk c.ma_decoder_init(readProc, seekProc, self, &decoder_config, &decoder);
+        };
         // Probing is done; the rest of the stream is pull-only.
         self.cache_enabled = false;
         self.cache.clearRetainingCapacity();
         self.cache_cursor = 0;
         if (dec_res != c.MA_SUCCESS) return error.DecoderInitFailed;
         defer _ = c.ma_decoder_uninit(&decoder);
+
+        if (self.is_file) {
+            var len: c.ma_uint64 = 0;
+            if (c.ma_decoder_get_length_in_pcm_frames(&decoder, &len) == c.MA_SUCCESS)
+                self.length_frames.store(len, .release);
+            self.setMessage("");
+            self.setPlaying(true, false);
+        }
 
         var device: c.ma_device = undefined;
         var device_config = c.ma_device_config_init(c.ma_device_type_playback);
@@ -521,11 +600,19 @@ pub const Player = struct {
 
         var frames_buf: [4096 * CHANNELS]f32 = undefined;
         while (!self.pcm_ring.isAborted()) {
+            const target = self.seek_frames.swap(std.math.maxInt(u64), .acq_rel);
+            if (target != std.math.maxInt(u64)) {
+                if (c.ma_decoder_seek_to_pcm_frame(&decoder, target) == c.MA_SUCCESS) {
+                    self.pcm_ring.clear();
+                    self.played_frames.store(target, .release);
+                }
+            }
             var frames_read: c.ma_uint64 = 0;
             const res = c.ma_decoder_read_pcm_frames(&decoder, &frames_buf, 4096, &frames_read);
             if (res != c.MA_SUCCESS or frames_read == 0) {
                 // At EOF the decoder reports MA_AT_END; anything else while
                 // aborted is just teardown noise.
+                if (res == c.MA_AT_END or frames_read == 0) self.drainThenFinish();
                 break;
             }
             const samples = frames_buf[0 .. @as(usize, @intCast(frames_read)) * CHANNELS];
@@ -533,6 +620,23 @@ pub const Player = struct {
             while (off < samples.len) {
                 off += self.pcm_ring.pushBlocking(samples[off..]) catch return;
             }
+        }
+    }
+
+    /// Decoder hit the end: let the device play out what's buffered, then
+    /// flag the track as finished so the UI can advance its queue. Returns
+    /// early on stop() (abort) and doesn't flag anything then.
+    fn drainThenFinish(self: *Player) void {
+        while (!self.pcm_ring.isAborted()) {
+            if (self.pcm_ring.available() == 0) {
+                // Let the device's own buffer empty too.
+                std.Io.sleep(self.io, .fromMilliseconds(150), .awake) catch {};
+                if (self.pcm_ring.isAborted()) return;
+                self.setPlaying(false, false);
+                self.finished.store(true, .release);
+                return;
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch {};
         }
     }
 
