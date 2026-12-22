@@ -1,0 +1,20 @@
+# Now-playing screen for a Pimoroni Pirate Audio (ST7789 240x240 LCD).
+# Instance name = the user soma runs as:  systemctl enable --now soma-display@pi
+[Unit]
+Description=soma now-playing display (%i)
+After=soma@%i.service
+Wants=soma@%i.service
+
+[Service]
+User=%i
+SupplementaryGroups=spi gpio
+# lgpio writes notify pipes into its working directory; / is read-only.
+WorkingDirectory=/tmp
+ExecStart=/usr/bin/python3 /usr/local/lib/soma/soma-display.py
+# SOMA_URL, DISPLAY_ROTATION, BACKLIGHT_TIMEOUT can go in /etc/default/soma-display
+EnvironmentFile=-/etc/default/soma-display
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

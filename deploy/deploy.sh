@@ -10,6 +10,8 @@
 #
 # Env: TARGET (default aarch64-linux-gnu.2.36: bookworm or newer, 64-bit OS;
 #      use arm-linux-gnueabihf.2.36 for 32-bit Raspberry Pi OS),
+#      NO_DISPLAY=1 to skip the Pirate Audio LCD service (it's enabled when
+#      the Pi has SPI and the Python libs it needs),
 #      CPU (default cortex_a53-aes-sha2: the Pi's BCM2710/RP3A0 lacks the
 #      optional ARMv8 crypto extensions that zig's cortex_a53 model assumes,
 #      and std.crypto (TLS) would die with SIGILL), SKIP_WEB=1 to reuse web/dist.
@@ -35,15 +37,23 @@ if [[ -z $svc_user ]]; then
 fi
 
 echo "==> installing on $host (service user: $svc_user)"
-scp -q "$out/bin/soma" "$root/deploy/soma@.service" "$host:/tmp/"
+scp -q "$out/bin/soma" "$root/deploy/soma@.service" "$root/deploy/soma-display@.service" \
+  "$root/deploy/display/soma-display.py" "$host:/tmp/"
 ssh -t "$host" "set -e
   sudo install -m 755 /tmp/soma /usr/local/bin/soma
   sudo install -m 644 /tmp/soma@.service /etc/systemd/system/soma@.service
-  rm -f /tmp/soma /tmp/soma@.service
+  sudo install -D -m 755 /tmp/soma-display.py /usr/local/lib/soma/soma-display.py
+  sudo install -m 644 /tmp/soma-display@.service /etc/systemd/system/soma-display@.service
+  rm -f /tmp/soma /tmp/soma@.service /tmp/soma-display.py /tmp/soma-display@.service
   sudo -u '$svc_user' mkdir -p ~$svc_user/Music
   sudo systemctl daemon-reload
   sudo systemctl enable soma@$svc_user >/dev/null
   sudo systemctl restart soma@$svc_user
+  if [ -z '${NO_DISPLAY:-}' ] && [ -e /dev/spidev0.1 ] && python3 -c 'import PIL, numpy, spidev, lgpio' 2>/dev/null; then
+    sudo systemctl enable soma-display@$svc_user >/dev/null
+    sudo systemctl restart soma-display@$svc_user
+    echo 'display service: on'
+  fi
   sleep 2
   systemctl --no-pager --lines=5 status soma@$svc_user || true"
 

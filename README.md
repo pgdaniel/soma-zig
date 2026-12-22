@@ -87,6 +87,16 @@ overrides like `SOMA_MUSIC_DIR=/mnt/usb/music` in `/etc/default/soma`. Logs:
 `journalctl -u soma@pi -f`. For 32-bit Raspberry Pi OS, set
 `TARGET=arm-linux-gnueabihf.2.36`.
 
+**Pirate Audio screen.** On a Pimoroni Pirate Audio board, the deploy also
+installs `soma-display@<user>` (`deploy/display/soma-display.py`). It shows
+cover art or channel artwork with the title, artist and album, a progress
+bar, and the web UI's address when idle. It uses Raspberry Pi OS's own
+python3-pil/numpy/spidev/lgpio and needs SPI enabled (`dtparam=spi=on`).
+Set `DISPLAY_ROTATION` (default 90) or `BACKLIGHT_TIMEOUT` (default 300 s)
+in `/etc/default/soma-display`, and `NO_DISPLAY=1 deploy/deploy.sh …` skips
+it. Preview a frame without the LCD:
+`SOMA_URL=http://pi.local:6680 python3 deploy/display/soma-display.py --png out.png`.
+
 **Building on the Pi.** The repo pins Zig in `.tool-versions`, which both
 asdf and [mise](https://mise.jdx.dev) read:
 
