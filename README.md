@@ -39,6 +39,7 @@ Environment:
 | `SOMA_HTTP_PORT` | 6680 when headless, else off | web UI and API port |
 | `SOMA_HTTP_ADDR` | `0.0.0.0` | bind address |
 | `SOMA_MUSIC_DIR` | `~/Music` | local music root |
+| `SOMA_AUDIO_DEVICE` | default, then first that opens | output device, by name substring (e.g. `hifiberry`) |
 | `SOMA_MQTT_HOST` … | off | MQTT bridge, see `zig/src/mqtt_bridge.zig` |
 
 ## Control
