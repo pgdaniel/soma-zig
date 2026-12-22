@@ -1,0 +1,100 @@
+# soma
+
+A SomaFM radio player and local music player, written in Zig. Run it in a
+terminal for the TUI, or headless (on a Raspberry Pi, say) and drive it from
+the built-in web UI, a Unix socket, or MQTT.
+
+- **Radio**: every SomaFM channel, with live track titles.
+- **Local music**: mp3, FLAC, WAV and Ogg Vorbis files under `~/Music`
+  (or `$SOMA_MUSIC_DIR`). Playing a track queues the rest of its folder;
+  "Play all" queues a whole folder. Pause, seek and next/previous work.
+- **Web UI** (React, embedded in the binary): a phone-friendly remote at
+  `http://<host>:6680/`. No auth: it's meant for your own network.
+
+## Build
+
+```sh
+(cd web && npm ci && npm run build)   # web UI → web/dist/index.html
+cd zig && zig build                    # embeds it; ./zig-out/bin/soma
+```
+
+Without the web build, `zig build` embeds a placeholder page and warns.
+`zig build test` runs the unit tests.
+
+Web UI development: run soma (`SOMA_HTTP_PORT=6680 ./zig-out/bin/soma`), then
+`cd web && npm run dev`. Vite proxies `/api` to `$SOMA_URL`
+(default `http://localhost:6680`).
+
+## Running
+
+| | |
+|---|---|
+| `soma` | TUI in a terminal. The web server is off unless `SOMA_HTTP_PORT` is set. |
+| `soma --headless` | No TUI. Also automatic when there's no TTY (systemd). The web server starts on port 6680. |
+
+Environment:
+
+| Variable | Default | |
+|---|---|---|
+| `SOMA_HTTP_PORT` | 6680 when headless, else off | web UI and API port |
+| `SOMA_HTTP_ADDR` | `0.0.0.0` | bind address |
+| `SOMA_MUSIC_DIR` | `~/Music` | local music root |
+| `SOMA_MQTT_HOST` … | off | MQTT bridge, see `zig/src/mqtt_bridge.zig` |
+
+## Control
+
+The socket (`$XDG_RUNTIME_DIR/soma.sock`, else `/tmp/soma-<uid>.sock`),
+MQTT `<prefix>/cmd`, and `POST /api/cmd` all take the same command lines:
+
+```
+status                     play [channel-id]      stop      toggle
+vol <0-100> | vol ±N       mute                   pause
+next / prev                surf-next / surf-prev  viz next
+file <path>                track-next / track-prev
+seek <seconds>             rescan
+```
+
+`file` paths are relative to the music root: a file queues its folder from
+that track on; a folder queues everything under it; `file` alone plays all.
+
+```sh
+curl -d 'play groovesalad' http://pi.local:6680/api/cmd
+curl -d 'file Artist/Album' http://pi.local:6680/api/cmd
+curl http://pi.local:6680/api/status
+```
+
+HTTP API: `GET /api/status`, `GET /api/channels`, `GET /api/library`,
+`POST /api/cmd`.
+
+## Raspberry Pi Zero 2 W
+
+Use 64-bit Raspberry Pi OS Lite (bookworm or newer). Audio goes to ALSA's
+default device: HDMI, or a USB/I²S DAC (the Zero has no analog out). Set the
+default with `raspi-config` → System → Audio, or in `/etc/asound.conf`.
+
+**Deploy from your laptop (recommended).** Zig cross-compiles, so the Pi
+needs no toolchain:
+
+```sh
+deploy/deploy.sh pi@soma.local          # build, copy, install, start
+rsync -a ~/Music/ pi@soma.local:Music/  # then press Rescan in the web UI
+```
+
+This installs `/usr/local/bin/soma` and the `soma@<user>` systemd service
+(`deploy/soma@.service`), running as that user with their `~/Music`. Put
+overrides like `SOMA_MUSIC_DIR=/mnt/usb/music` in `/etc/default/soma`. Logs:
+`journalctl -u soma@pi -f`. For 32-bit Raspberry Pi OS, set
+`TARGET=arm-linux-gnueabihf.2.36`.
+
+**Building on the Pi.** The repo pins Zig in `.tool-versions`, which both
+asdf and [mise](https://mise.jdx.dev) read:
+
+```sh
+curl https://mise.run | sh && ~/.local/bin/mise activate bash >> ~/.bashrc
+cd soma-zig && mise trust && mise install     # installs the pinned zig
+cd zig && zig build -Doptimize=ReleaseSafe -Dweb-index=/path/to/index.html
+```
+
+A Zero 2 W has only 512 MB of RAM, so add swap (`sudo dphys-swapfile`,
+`CONF_SWAPSIZE=1024`) and expect a slow build. Build the web UI on another
+machine and copy `web/dist/index.html` over; Node is heavy on a Zero.

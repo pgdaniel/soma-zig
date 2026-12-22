@@ -1,0 +1,19 @@
+# soma as a headless service. Instance name = the user to run as, whose
+# ~/Music is the library:  systemctl enable --now soma@pi
+[Unit]
+Description=soma radio / music player (%i)
+Wants=network-online.target
+After=network-online.target sound.target
+
+[Service]
+User=%i
+SupplementaryGroups=audio
+ExecStart=/usr/local/bin/soma --headless
+Environment=SOMA_HTTP_PORT=6680
+# Optional overrides go here (see README):
+EnvironmentFile=-/etc/default/soma
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

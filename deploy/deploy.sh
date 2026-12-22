@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Build soma for a Raspberry Pi Zero 2 W (64-bit Raspberry Pi OS) and install
+# it there as a systemd service.
+#
+#   deploy/deploy.sh <ssh-host> [service-user]
+#
+# <ssh-host> is anything ssh accepts (pi@soma.local, an ~/.ssh/config alias).
+# [service-user] owns ~/Music and runs the service; defaults to the ssh login.
+# Needs passwordless (or interactive) sudo on the Pi.
+#
+# Env: TARGET (default aarch64-linux-gnu.2.36: bookworm or newer, 64-bit OS;
+#      use arm-linux-gnueabihf.2.36 for 32-bit Raspberry Pi OS),
+#      CPU (default cortex_a53), SKIP_WEB=1 to reuse web/dist.
+set -euo pipefail
+
+host=${1:?usage: deploy/deploy.sh <ssh-host> [service-user]}
+svc_user=${2:-}
+target=${TARGET:-aarch64-linux-gnu.2.36}
+cpu=${CPU:-cortex_a53}
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/zig/zig-out/pi
+
+if [[ -z ${SKIP_WEB:-} ]]; then
+  echo "==> building web UI"
+  (cd "$root/web" && npm ci --no-audit --no-fund && npm run build)
+fi
+
+echo "==> cross-compiling for $target ($cpu)"
+(cd "$root/zig" && zig build -Doptimize=ReleaseSafe -Dtarget="$target" -Dcpu="$cpu" --prefix "$out")
+
+if [[ -z $svc_user ]]; then
+  svc_user=$(ssh "$host" 'id -un')
+fi
+
+echo "==> installing on $host (service user: $svc_user)"
+scp -q "$out/bin/soma" "$root/deploy/soma@.service" "$host:/tmp/"
+ssh -t "$host" "set -e
+  sudo install -m 755 /tmp/soma /usr/local/bin/soma
+  sudo install -m 644 /tmp/soma@.service /etc/systemd/system/soma@.service
+  rm -f /tmp/soma /tmp/soma@.service
+  sudo -u '$svc_user' mkdir -p ~$svc_user/Music
+  sudo systemctl daemon-reload
+  sudo systemctl enable soma@$svc_user >/dev/null
+  sudo systemctl restart soma@$svc_user
+  sleep 2
+  systemctl --no-pager --lines=5 status soma@$svc_user || true"
+
+echo "==> web UI: http://${host#*@}:6680/"

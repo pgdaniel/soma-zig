@@ -35,9 +35,12 @@ pub fn build(b: *std.Build) void {
     // one file. Without a build, a placeholder page is embedded instead.
     const web_index = b.option([]const u8, "web-index", "Path to the built web UI (default ../web/dist/index.html)") orelse "../web/dist/index.html";
     const web_files = b.addWriteFiles();
-    const have_web = if (std.Io.Dir.cwd().access(b.graph.io, b.pathFromRoot(web_index), .{})) |_| true else |_| false;
+    const web_abs = std.fs.path.isAbsolute(web_index);
+    const web_src: std.Build.LazyPath = if (web_abs) .{ .cwd_relative = web_index } else b.path(web_index);
+    const web_check = if (web_abs) web_index else b.pathFromRoot(web_index);
+    const have_web = if (std.Io.Dir.cwd().access(b.graph.io, web_check, .{})) |_| true else |_| false;
     if (have_web) {
-        _ = web_files.addCopyFile(b.path(web_index), "index.html");
+        _ = web_files.addCopyFile(web_src, "index.html");
     } else {
         std.log.warn("web UI not built ({s} missing): embedding a placeholder. Run `npm ci && npm run build` in ../web.", .{web_index});
         _ = web_files.add("index.html",
