@@ -52,8 +52,17 @@ fn fetchBody(
     var redirect_buf: [8 * 1024]u8 = undefined;
     var res = try req.receiveHead(&redirect_buf);
     if (res.head.status != .ok) return error.BadStatus;
+    // SomaFM serves gzip; decode per content-encoding (the plain `reader`
+    // hands back the compressed bytes).
+    const decompress_buf: []u8 = switch (res.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
     var transfer_buf: [4096]u8 = undefined;
-    const reader = res.reader(&transfer_buf);
+    var decompress: std.http.Decompress = undefined;
+    const reader = res.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
     return reader.allocRemaining(arena, .limited(max_size));
 }
 
