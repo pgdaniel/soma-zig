@@ -26,3 +26,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     try app.run();
 }
+
+test {
+    _ = @import("tags.zig");
+    _ = @import("library.zig");
+    _ = @import("ipc.zig");
+}

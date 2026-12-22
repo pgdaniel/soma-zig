@@ -10,7 +10,9 @@
 //! Routes:
 //!   GET  /api/status    status JSON (same as the socket's `status`)
 //!   GET  /api/channels  JSON array of channels, SomaFM's default order
-//!   GET  /api/library   {"root","files":[relative paths...],"scanning"}
+//!   GET  /api/library   {"root","files":[{path,title,artist,album,track}],"scanning"}
+//!   GET  /api/cover?file=<path>  cover art for a library file (embedded or
+//!                       cover.jpg/folder.jpg beside it), 404 if none
 //!   POST /api/cmd       body is one socket command line ("play groovesalad",
 //!                       "vol 40", "toggle", ...) → 200 "ok" / 400 "err ..."
 //!   GET  anything else  the web UI (single-page app)
@@ -96,6 +98,10 @@ const html_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "text/html; charset=utf-8" },
 };
 
+fn notFound(req: *std.http.Server.Request) !void {
+    return req.respond("not found\n", .{ .status = .not_found, .extra_headers = &text_headers });
+}
+
 fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
     const target = req.head.target;
     const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
@@ -120,6 +126,31 @@ fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
             return req.respond("{}", .{ .status = .internal_server_error, .extra_headers = &json_headers });
         defer ctx.alloc.free(body);
         return req.respond(body, .{ .extra_headers = &json_headers });
+    }
+
+    if (std.mem.eql(u8, path, "/api/cover")) {
+        // ?file=<percent-encoded path relative to the music root>
+        const query = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[q + 1 ..] else "";
+        var file_buf: [2048]u8 = undefined;
+        var rel: []const u8 = "";
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |kv| {
+            if (!std.mem.startsWith(u8, kv, "file=")) continue;
+            const raw = kv[5..];
+            if (raw.len > file_buf.len) break;
+            @memcpy(file_buf[0..raw.len], raw);
+            for (file_buf[0..raw.len]) |*ch| if (ch.* == '+') {
+                ch.* = ' ';
+            };
+            rel = std.Uri.percentDecodeInPlace(file_buf[0..raw.len]);
+        }
+        const lib = ctx.server.lib orelse return notFound(req);
+        const art = lib.cover(ctx.alloc, rel) orelse return notFound(req);
+        defer ctx.alloc.free(art.bytes);
+        return req.respond(art.bytes, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = art.mime },
+            .{ .name = "cache-control", .value = "max-age=86400" },
+        } });
     }
 
     if (std.mem.eql(u8, path, "/api/cmd")) {

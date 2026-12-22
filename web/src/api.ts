@@ -10,6 +10,9 @@ export type Status = {
   paused: boolean;
   source: "" | "radio" | "file";
   file: string;
+  title: string;
+  artist: string;
+  album: string;
   position_ms: number;
   duration_ms: number;
   queue_pos: number;
@@ -28,7 +31,10 @@ export type Channel = {
   image: string;
 };
 
-export type Library = { root: string; files: string[]; scanning: boolean };
+export type Track = { path: string; title: string; artist: string; album: string; track: number };
+export type Library = { root: string; files: Track[]; scanning: boolean };
+
+export const coverUrl = (path: string) => `/api/cover?file=${encodeURIComponent(path)}`;
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(path, { cache: "no-store" });

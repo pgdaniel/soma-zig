@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cmd, getChannels, getLibrary, getStatus, type Channel, type Library, type Status } from "./api";
+import { cmd, coverUrl, getChannels, getLibrary, getStatus, type Channel, type Library, type Status, type Track } from "./api";
 
 type Tab = "radio" | "library";
 
@@ -186,10 +186,10 @@ function LibraryView({
   const { dirs, here } = useMemo(() => {
     const prefix = cwd ? cwd + "/" : "";
     const dirs = new Map<string, number>();
-    const here: string[] = [];
+    const here: Track[] = [];
     for (const f of files) {
-      if (!f.startsWith(prefix)) continue;
-      const rest = f.slice(prefix.length);
+      if (!f.path.startsWith(prefix)) continue;
+      const rest = f.path.slice(prefix.length);
       const slash = rest.indexOf("/");
       if (slash < 0) here.push(f);
       else {
@@ -203,7 +203,7 @@ function LibraryView({
   const results = useMemo(() => {
     const needle = q.trim().toLowerCase();
     if (!needle) return null;
-    return files.filter((f) => f.toLowerCase().includes(needle)).slice(0, 300);
+    return files.filter((f) => [f.path, f.title, f.artist, f.album].some((s) => s.toLowerCase().includes(needle))).slice(0, 300);
   }, [files, q]);
 
   if (!library) return <Empty>Loading library…</Empty>;
@@ -233,7 +233,7 @@ function LibraryView({
         <ul className="files">
           {results.length === 0 && <li className="none">No matches</li>}
           {results.map((f) => (
-            <FileRow key={f} path={f} showDir active={f === current} onPlay={() => send(`file ${f}`)} />
+            <FileRow key={f.path} t={f} showWhere active={f.path === current} onPlay={() => send(`file ${f.path}`)} />
           ))}
         </ul>
       ) : (
@@ -261,7 +261,7 @@ function LibraryView({
               </li>
             ))}
             {here.map((f) => (
-              <FileRow key={f} path={f} active={f === current} onPlay={() => send(`file ${f}`)} />
+              <FileRow key={f.path} t={f} active={f.path === current} onPlay={() => send(`file ${f.path}`)} />
             ))}
           </ul>
         </>
@@ -270,16 +270,17 @@ function LibraryView({
   );
 }
 
-function FileRow({ path, active, showDir, onPlay }: { path: string; active: boolean; showDir?: boolean; onPlay: () => void }) {
-  const slash = path.lastIndexOf("/");
-  const name = path.slice(slash + 1);
+function FileRow({ t, active, showWhere, onPlay }: { t: Track; active: boolean; showWhere?: boolean; onPlay: () => void }) {
+  const slash = t.path.lastIndexOf("/");
+  const name = t.path.slice(slash + 1);
+  const sub = [t.artist, t.album].filter(Boolean).join(" · ") || (showWhere && slash > 0 ? t.path.slice(0, slash) : "");
   return (
     <li>
       <button className={`row file ${active ? "active" : ""}`} onClick={onPlay}>
-        <span className="icon">{active ? <span className="eq" /> : "♪"}</span>
+        <span className="icon">{active ? <span className="eq" /> : t.track ? <span className="tn">{t.track}</span> : "♪"}</span>
         <span className="name">
-          {prettyName(name)}
-          {showDir && slash > 0 && <span className="dirname">{path.slice(0, slash)}</span>}
+          {t.title || prettyName(name)}
+          {sub && <span className="dirname">{sub}</span>}
         </span>
         <span className="ext">{name.slice(name.lastIndexOf(".") + 1)}</span>
       </button>
@@ -329,8 +330,9 @@ function NowPlaying({
     subtitle = s!.track ? s!.channel : s!.connecting ? "Connecting…" : "";
   } else if (isFile) {
     const slash = s!.file.lastIndexOf("/");
-    title = prettyName(s!.file.slice(slash + 1));
-    subtitle = [slash > 0 ? s!.file.slice(0, slash) : "", `${s!.queue_pos + 1} of ${s!.queue_len}`].filter(Boolean).join(" · ");
+    title = s!.title || prettyName(s!.file.slice(slash + 1));
+    const where = [s!.artist, s!.album].filter(Boolean).join(" — ") || (slash > 0 ? s!.file.slice(0, slash) : "");
+    subtitle = [where, `${s!.queue_pos + 1} of ${s!.queue_len}`].filter(Boolean).join(" · ");
   }
 
   const radioStep = (d: number) => {
@@ -346,7 +348,15 @@ function NowPlaying({
         <Seek pos={pos} dur={s!.duration_ms} onSeek={(ms) => send(`seek ${Math.round(ms / 1000)}`)} />
       )}
       <div className="np-row">
-        <div className="art">{isRadio && channel?.image ? <img src={channel.image} alt="" /> : <span>{isFile ? "♪" : "◉"}</span>}</div>
+        <div className="art">
+          {isRadio && channel?.image ? (
+            <img src={channel.image} alt="" />
+          ) : isFile ? (
+            <Cover key={s!.file} path={s!.file} />
+          ) : (
+            <span>◉</span>
+          )}
+        </div>
         <div className="np-text">
           <div className="np-title">{title}</div>
           <div className="np-sub">
@@ -441,6 +451,11 @@ function Volume({ value, send }: { value: number; send: (l: string) => void }) {
       <span className="vol-n">{v}</span>
     </div>
   );
+}
+
+function Cover({ path }: { path: string }) {
+  const [ok, setOk] = useState(true);
+  return ok ? <img src={coverUrl(path)} alt="" onError={() => setOk(false)} /> : <span>♪</span>;
 }
 
 function fmt(ms: number) {

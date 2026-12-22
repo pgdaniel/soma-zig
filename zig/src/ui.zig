@@ -54,6 +54,9 @@ pub const App = struct {
     queue: std.ArrayList([]const u8) = .empty,
     queue_idx: usize = 0,
     playing_file: bool = false,
+    /// Tags of the current local track (strings point into cur_tags_buf).
+    cur_tags: library.Tags = .{},
+    cur_tags_buf: [768]u8 = undefined,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, headless: bool) !*App {
         const self = try allocator.create(App);
@@ -265,14 +268,16 @@ pub const App = struct {
             return;
         };
         const base = rel[if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| i + 1 else 0..];
-        self.player.play(abs, base) catch {
+        self.cur_tags = self.library.lookup(rel, &self.cur_tags_buf) orelse .{};
+        const shown = if (self.cur_tags.title.len > 0) self.cur_tags.title else base;
+        self.player.play(abs, shown) catch {
             self.setStatus("Playback error");
             return;
         };
         self.playing_idx = null;
         self.playing_file = true;
         var buf: [256]u8 = undefined;
-        self.setStatus(std.fmt.bufPrint(&buf, "Playing: {s}", .{base}) catch "Playing");
+        self.setStatus(std.fmt.bufPrint(&buf, "Playing: {s}", .{shown}) catch "Playing");
     }
 
     fn skipTrack(self: *App, delta: i32) void {
@@ -322,6 +327,13 @@ pub const App = struct {
         writeJsonEscaped(&w, snap.track) catch return;
         w.print("\",\"volume\":{d},\"paused\":{},\"source\":\"{s}\",\"file\":", .{ self.volume, snap.paused, source }) catch return;
         library.writeJsonString(&w, file) catch return;
+        const t: library.Tags = if (self.playing_file) self.cur_tags else .{};
+        w.writeAll(",\"title\":") catch return;
+        library.writeJsonString(&w, t.title) catch return;
+        w.writeAll(",\"artist\":") catch return;
+        library.writeJsonString(&w, t.artist) catch return;
+        w.writeAll(",\"album\":") catch return;
+        library.writeJsonString(&w, t.album) catch return;
         w.print(",\"position_ms\":{d},\"duration_ms\":{d},\"queue_pos\":{d},\"queue_len\":{d},\"message\":", .{
             snap.position_ms,                             snap.duration_ms,
             if (self.playing_file) self.queue_idx else 0, if (self.playing_file) self.queue.items.len else 0,
@@ -673,8 +685,10 @@ pub const App = struct {
             }) catch "";
             var q_buf: [32]u8 = undefined;
             const q = std.fmt.bufPrint(&q_buf, "{d} of {d}", .{ self.queue_idx + 1, self.queue.items.len }) catch "";
-            self.infoLine(row0 + 0, col0, inner_w, "File:", ct[0..snap.channel_title.len], true);
-            self.infoLine(row0 + 1, col0, inner_w, "Folder:", if (slash) |i| rel[0..i] else "", false);
+            const t = self.cur_tags;
+            self.infoLine(row0 + 0, col0, inner_w, "Title:", ct[0..snap.channel_title.len], true);
+            self.infoLine(row0 + 1, col0, inner_w, if (t.artist.len > 0) "Artist:" else "Folder:", if (t.artist.len > 0) t.artist else if (slash) |i| rel[0..i] else "", false);
+            if (t.album.len > 0) self.infoLine(row0 + 4, col0, inner_w, "Album:", t.album, false);
             self.infoLine(row0 + 2, col0, inner_w, "Time:", pos, false);
             self.infoLine(row0 + 3, col0, inner_w, "Queue:", q, false);
             var vb: [16]u8 = undefined;

@@ -3,6 +3,15 @@
 //! Scanned on a background thread at startup and on `rescan`; the UI thread
 //! looks paths up here to build play queues, the web server serves the JSON.
 const std = @import("std");
+const tags_mod = @import("tags.zig");
+
+pub const Tags = tags_mod.Tags;
+
+pub const Entry = struct {
+    /// Relative to the music root.
+    path: []const u8,
+    tags: Tags,
+};
 
 pub const extensions = [_][]const u8{ ".mp3", ".flac", ".wav", ".ogg", ".oga" };
 
@@ -21,7 +30,7 @@ pub const Library = struct {
     mtx: std.Io.Mutex = .init,
     /// Owns `files` and `json`; replaced wholesale on each scan.
     arena: ?*std.heap.ArenaAllocator = null,
-    files: []const []const u8 = &.{},
+    files: []const Entry = &.{},
     json: []const u8 = "",
     scanning: std.atomic.Value(bool) = .init(false),
 
@@ -62,7 +71,7 @@ pub const Library = struct {
         }
         const a = arena.allocator();
 
-        var list: std.ArrayList([]const u8) = .empty;
+        var list: std.ArrayList(Entry) = .empty;
         if (self.root.len > 0) walk: {
             var dir = std.Io.Dir.openDirAbsolute(self.io, self.root, .{ .iterate = true }) catch break :walk;
             defer dir.close(self.io);
@@ -73,19 +82,31 @@ pub const Library = struct {
                 if (entry.kind != .file and entry.kind != .sym_link) continue;
                 if (!isAudio(entry.basename)) continue;
                 if (entry.basename[0] == '.') continue;
-                try list.append(a, try a.dupe(u8, entry.path));
+                const t: Tags = if (entry.dir.openFile(self.io, entry.basename, .{})) |f| blk: {
+                    defer f.close(self.io);
+                    break :blk tags_mod.read(a, self.io, f).tags;
+                } else |_| .{};
+                try list.append(a, .{ .path = try a.dupe(u8, entry.path), .tags = t });
             }
         }
-        std.mem.sort([]const u8, list.items, {}, lessPath);
+        std.mem.sort(Entry, list.items, {}, lessEntry);
 
         var out: std.Io.Writer.Allocating = .init(a);
         const w = &out.writer;
         try w.writeAll("{\"root\":");
         try writeJsonString(w, self.root);
         try w.writeAll(",\"files\":[");
-        for (list.items, 0..) |f, i| {
+        for (list.items, 0..) |e, i| {
             if (i > 0) try w.writeByte(',');
-            try writeJsonString(w, f);
+            try w.writeAll("{\"path\":");
+            try writeJsonString(w, e.path);
+            try w.writeAll(",\"title\":");
+            try writeJsonString(w, e.tags.title);
+            try w.writeAll(",\"artist\":");
+            try writeJsonString(w, e.tags.artist);
+            try w.writeAll(",\"album\":");
+            try writeJsonString(w, e.tags.album);
+            try w.print(",\"track\":{d}}}", .{e.tags.track});
         }
         try w.writeAll("]}");
 
@@ -103,8 +124,82 @@ pub const Library = struct {
         std.debug.print("soma: {d} music files under {s}\n", .{ list.items.len, self.root });
     }
 
-    fn lessPath(_: void, a: []const u8, b: []const u8) bool {
-        return std.ascii.lessThanIgnoreCase(a, b);
+    /// Folder, then album, then track number, then path: so a folder that
+    /// mixes albums still plays each album in order.
+    fn lessEntry(_: void, a: Entry, b: Entry) bool {
+        const da = dirname(a.path);
+        const db = dirname(b.path);
+        if (!std.mem.eql(u8, da, db)) return std.ascii.lessThanIgnoreCase(da, db);
+        if (!std.ascii.eqlIgnoreCase(a.tags.album, b.tags.album)) return std.ascii.lessThanIgnoreCase(a.tags.album, b.tags.album);
+        if (a.tags.track != b.tags.track) return a.tags.track < b.tags.track;
+        return std.ascii.lessThanIgnoreCase(a.path, b.path);
+    }
+
+    /// Tags for `rel`, with strings copied into `buf` (truncated to fit).
+    pub fn lookup(self: *Library, rel: []const u8, buf: *[768]u8) ?Tags {
+        self.mtx.lockUncancelable(self.io);
+        defer self.mtx.unlock(self.io);
+        for (self.files) |e| {
+            if (!std.mem.eql(u8, e.path, rel)) continue;
+            var w = std.Io.Writer.fixed(buf);
+            var out: Tags = .{ .track = e.tags.track };
+            inline for (.{ "title", "artist", "album" }) |f| {
+                const v = @field(e.tags, f);
+                const start = w.end;
+                w.writeAll(v[0..@min(v.len, 255)]) catch {};
+                @field(out, f) = buf[start..w.end];
+            }
+            return out;
+        }
+        return null;
+    }
+
+    pub fn contains(self: *Library, rel: []const u8) bool {
+        self.mtx.lockUncancelable(self.io);
+        defer self.mtx.unlock(self.io);
+        for (self.files) |e| if (std.mem.eql(u8, e.path, rel)) return true;
+        return false;
+    }
+
+    /// Cover art for a library file: embedded picture, else a cover/folder
+    /// image in its folder. Bytes owned by `alloc`.
+    pub fn cover(self: *Library, alloc: std.mem.Allocator, rel: []const u8) ?struct { bytes: []u8, mime: []const u8 } {
+        if (!self.contains(rel)) return null;
+        var path_buf: [2048]u8 = undefined;
+        const abs = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.root, rel }) catch return null;
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        if (std.Io.Dir.cwd().openFile(self.io, abs, .{})) |f| {
+            defer f.close(self.io);
+            const r = tags_mod.read(arena.allocator(), self.io, f);
+            if (r.picture) |p| if (p.len > 0 and p.len < 16 * 1024 * 1024) {
+                const bytes = alloc.alloc(u8, @intCast(p.len)) catch return null;
+                const got = f.readPositionalAll(self.io, bytes, p.offset) catch 0;
+                if (got == bytes.len) return .{ .bytes = bytes, .mime = if (std.mem.indexOf(u8, p.mime, "png") != null) "image/png" else "image/jpeg" };
+                alloc.free(bytes);
+            };
+        } else |_| {}
+
+        const dir = dirname(rel);
+        const names = [_][]const u8{ "cover.jpg", "Cover.jpg", "folder.jpg", "Folder.jpg", "front.jpg", "cover.png", "folder.png" };
+        for (names) |n| {
+            const p = (if (dir.len > 0)
+                std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ self.root, dir, n })
+            else
+                std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.root, n })) catch continue;
+            const f = std.Io.Dir.cwd().openFile(self.io, p, .{}) catch continue;
+            defer f.close(self.io);
+            const len = f.length(self.io) catch continue;
+            if (len == 0 or len > 16 * 1024 * 1024) continue;
+            const bytes = alloc.alloc(u8, @intCast(len)) catch return null;
+            const got = f.readPositionalAll(self.io, bytes, 0) catch 0;
+            if (got != bytes.len) {
+                alloc.free(bytes);
+                continue;
+            }
+            return .{ .bytes = bytes, .mime = if (std.mem.endsWith(u8, n, ".png")) "image/png" else "image/jpeg" };
+        }
+        return null;
     }
 
     /// Copy of the library JSON, owned by the caller.
@@ -134,11 +229,12 @@ pub const Library = struct {
         }
         var start: ?usize = null;
 
-        const dir_of_file: ?[]const u8 = for (self.files) |f| {
-            if (std.mem.eql(u8, f, rel)) break dirname(f);
+        const dir_of_file: ?[]const u8 = for (self.files) |e| {
+            if (std.mem.eql(u8, e.path, rel)) break dirname(e.path);
         } else null;
 
-        for (self.files) |f| {
+        for (self.files) |e| {
+            const f = e.path;
             const take = if (dir_of_file) |d|
                 std.mem.eql(u8, dirname(f), d)
             else

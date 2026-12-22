@@ -284,6 +284,10 @@ select,
   font-size: 12px;
   text-transform: uppercase;
 }
+.row .tn {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .row.dir .name {
   font-weight: 500;
 }
