@@ -87,10 +87,10 @@ const Bridge = struct {
             if (!self.up.load(.acquire)) continue;
             if (self.republish.swap(false, .acq_rel)) last_len = .{std.math.maxInt(usize)} ** n_fields;
 
-            var snap_buf: [1024]u8 = undefined;
+            var snap_buf: [2048]u8 = undefined;
             const snap = self.server.statusSnapshot(&snap_buf);
             if (snap.len == 0) continue;
-            var fba_buf: [4096]u8 = undefined;
+            var fba_buf: [8192]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
             const parsed = std.json.parseFromSlice(JsonStatus, fba.allocator(), snap, .{
                 .ignore_unknown_fields = true,

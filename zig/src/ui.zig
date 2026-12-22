@@ -4,6 +4,7 @@ const channels_mod = @import("channels.zig");
 const player_mod = @import("player.zig");
 const visualizer = @import("visualizer.zig");
 const ipc = @import("ipc.zig");
+const library = @import("library.zig");
 
 const Channel = channels_mod.Channel;
 const Player = player_mod.Player;
@@ -46,6 +47,14 @@ pub const App = struct {
     status_buf: [256]u8 = undefined,
     status_len: usize = 0,
 
+    /// Local music: the library, and the play queue (relative paths, owned
+    /// by `allocator`) built from it. queue_idx is the current track while
+    /// playing_file is set.
+    library: library.Library,
+    queue: std.ArrayList([]const u8) = .empty,
+    queue_idx: usize = 0,
+    playing_file: bool = false,
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, headless: bool) !*App {
         const self = try allocator.create(App);
         self.* = .{
@@ -57,9 +66,12 @@ pub const App = struct {
             .client = .{ .allocator = allocator, .io = io },
             .channel_arena = std.heap.ArenaAllocator.init(allocator),
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
-            .ipc = .{ .alloc = allocator },
+            .ipc = .{ .alloc = allocator, .headless = headless },
+            .library = .init(allocator, io),
         };
         self.setStatus("Loading SomaFM channels...");
+        self.ipc.lib = &self.library;
+        self.library.rescan();
         self.ipc.start(allocator, io) catch {};
         return self;
     }
@@ -67,6 +79,8 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         self.ipc.shutdown();
         self.player.deinit();
+        self.clearQueue();
+        self.queue.deinit(self.allocator);
         if (self.viz) |*v| v.deinit(self.allocator);
         self.client.deinit();
         self.channel_arena.deinit();
@@ -114,6 +128,7 @@ pub const App = struct {
                 ipc_cmds.clearRetainingCapacity();
                 self.draw();
             }
+            if (self.checkTrackFinished()) self.draw();
             self.publishStatus();
             const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
             if (now - self.last_viz_ms >= 80) {
@@ -147,6 +162,7 @@ pub const App = struct {
             self.ipc.drain(&ipc_cmds);
             for (ipc_cmds.items) |cmd| self.applyCommand(cmd);
             ipc_cmds.clearRetainingCapacity();
+            _ = self.checkTrackFinished();
             self.publishStatus();
             std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch {};
         }
@@ -202,7 +218,83 @@ pub const App = struct {
                 self.playSelected();
             },
             .viz_next => self.cycleViz(),
+            .file => |p| self.playLibrary(p.buf[0..p.len]),
+            .pause_toggle => {
+                const paused = !self.player.isPaused();
+                self.player.setPaused(paused);
+                self.setStatus(if (paused) "Paused" else "Resumed");
+            },
+            .track => |d| self.skipTrack(d),
+            .seek_s => |sec| self.player.seek(@as(u64, sec) * 1000),
+            .rescan => {
+                self.library.rescan();
+                self.setStatus("Rescanning music library");
+            },
         }
+    }
+
+    // --------------------------------------------------------------
+    // Local music
+    // --------------------------------------------------------------
+    fn clearQueue(self: *App) void {
+        for (self.queue.items) |p| self.allocator.free(p);
+        self.queue.clearRetainingCapacity();
+        self.queue_idx = 0;
+    }
+
+    /// Queue `rel` (a file: its folder from there; a folder: everything in
+    /// it) and start playing.
+    fn playLibrary(self: *App, rel: []const u8) void {
+        const q = (self.library.queueFor(self.allocator, rel) catch null) orelse {
+            self.setStatus("Not in music library");
+            return;
+        };
+        self.clearQueue();
+        self.queue.appendSlice(self.allocator, q.items) catch {};
+        self.allocator.free(q.items);
+        self.playQueueAt(q.start);
+    }
+
+    fn playQueueAt(self: *App, idx: usize) void {
+        if (idx >= self.queue.items.len) return;
+        self.queue_idx = idx;
+        const rel = self.queue.items[idx];
+        var path_buf: [2048]u8 = undefined;
+        const abs = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.library.root, rel }) catch {
+            self.setStatus("Path too long");
+            return;
+        };
+        const base = rel[if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| i + 1 else 0..];
+        self.player.play(abs, base) catch {
+            self.setStatus("Playback error");
+            return;
+        };
+        self.playing_idx = null;
+        self.playing_file = true;
+        var buf: [256]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "Playing: {s}", .{base}) catch "Playing");
+    }
+
+    fn skipTrack(self: *App, delta: i32) void {
+        if (!self.playing_file or self.queue.items.len == 0) return;
+        const n: i64 = @intCast(self.queue.items.len);
+        const next = @as(i64, @intCast(self.queue_idx)) + delta;
+        if (next < 0 or next >= n) return;
+        self.playQueueAt(@intCast(next));
+    }
+
+    /// Advance the queue when a local track plays out. True if it did anything.
+    fn checkTrackFinished(self: *App) bool {
+        if (!self.player.takeFinished()) return false;
+        if (!self.playing_file) return false;
+        if (self.queue_idx + 1 < self.queue.items.len) {
+            self.playQueueAt(self.queue_idx + 1);
+        } else {
+            self.playing_file = false;
+            self.player.stop();
+            self.setStatus("End of queue");
+        }
+        return true;
     }
 
     /// Publishes the one-line JSON status snapshot the IPC thread serves.
@@ -213,8 +305,10 @@ pub const App = struct {
         const snap = self.player.snapshot(&ct, &tr, &msg);
         const channel: []const u8 = if (self.playing_idx) |pi| self.channels[pi].title else "";
         const channel_id: []const u8 = if (self.playing_idx) |pi| self.channels[pi].id else "";
+        const file: []const u8 = if (self.playing_file and self.queue_idx < self.queue.items.len) self.queue.items[self.queue_idx] else "";
+        const source: []const u8 = if (self.playing_file) "file" else if (self.playing_idx != null) "radio" else "";
 
-        var buf: [768]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         w.writeAll("{\"playing\":") catch return;
         w.writeAll(if (snap.playing) "true" else "false") catch return;
@@ -226,7 +320,14 @@ pub const App = struct {
         writeJsonEscaped(&w, channel_id) catch return;
         w.writeAll("\",\"track\":\"") catch return;
         writeJsonEscaped(&w, snap.track) catch return;
-        w.print("\",\"volume\":{d}}}", .{self.volume}) catch return;
+        w.print("\",\"volume\":{d},\"paused\":{},\"source\":\"{s}\",\"file\":", .{ self.volume, snap.paused, source }) catch return;
+        library.writeJsonString(&w, file) catch return;
+        w.print(",\"position_ms\":{d},\"duration_ms\":{d},\"queue_pos\":{d},\"queue_len\":{d},\"message\":", .{
+            snap.position_ms,                             snap.duration_ms,
+            if (self.playing_file) self.queue_idx else 0, if (self.playing_file) self.queue.items.len else 0,
+        }) catch return;
+        library.writeJsonString(&w, if (snap.message.len > 0) snap.message else self.status_buf[0..self.status_len]) catch return;
+        w.writeAll("}") catch return;
         self.ipc.publishStatus(w.buffered());
     }
 
@@ -258,11 +359,39 @@ pub const App = struct {
             return;
         };
         self.channels = chans;
+        self.publishChannels();
         var buf: [256]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&buf, "{d} channels loaded", .{chans.len}) catch "Channels loaded");
         self.selected = 0;
         self.scroll = 0;
         self.draw();
+    }
+
+    /// Hand the channel list (as JSON) to the web server.
+    fn publishChannels(self: *App) void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        w.writeByte('[') catch return;
+        for (self.channels, 0..) |ch, i| {
+            if (i > 0) w.writeByte(',') catch return;
+            const fields = [_]struct { []const u8, []const u8 }{
+                .{ "id", ch.id },                 .{ "title", ch.title },
+                .{ "description", ch.description }, .{ "genre", ch.genre },
+                .{ "dj", ch.dj },                 .{ "listeners", ch.listeners },
+                .{ "last_playing", ch.last_playing }, .{ "image", ch.image },
+            };
+            w.writeByte('{') catch return;
+            for (fields, 0..) |f, j| {
+                if (j > 0) w.writeByte(',') catch return;
+                library.writeJsonString(w, f[0]) catch return;
+                w.writeByte(':') catch return;
+                library.writeJsonString(w, f[1]) catch return;
+            }
+            w.writeByte('}') catch return;
+        }
+        w.writeByte(']') catch return;
+        self.ipc.publishChannels(out.written());
     }
 
     fn moveSelection(self: *App, delta: i32) void {
@@ -288,6 +417,7 @@ pub const App = struct {
         var buf: [256]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&buf, "Tuning in: {s}", .{ch.title}) catch "Tuning in...");
         self.playing_idx = self.selected;
+        self.playing_file = false;
         self.player.play(ch.urls[0], ch.title) catch {
             self.setStatus("Playback error");
             return;
@@ -301,6 +431,7 @@ pub const App = struct {
     fn stopPlayback(self: *App) void {
         self.player.stop();
         self.playing_idx = null;
+        self.playing_file = false;
         self.setStatus("Stopped");
     }
 
@@ -530,6 +661,26 @@ pub const App = struct {
         var tr: [256]u8 = undefined;
         var msg: [256]u8 = undefined;
         const snap = self.player.snapshot(&ct, &tr, &msg);
+
+        if (self.playing_file and self.queue_idx < self.queue.items.len) {
+            const rel = self.queue.items[self.queue_idx];
+            const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+            var pos_buf: [64]u8 = undefined;
+            const pos = std.fmt.bufPrint(&pos_buf, "{d}:{d:0>2} / {d}:{d:0>2}{s}", .{
+                snap.position_ms / 60000,  snap.position_ms / 1000 % 60,
+                snap.duration_ms / 60000, snap.duration_ms / 1000 % 60,
+                if (snap.paused) "  (paused)" else "",
+            }) catch "";
+            var q_buf: [32]u8 = undefined;
+            const q = std.fmt.bufPrint(&q_buf, "{d} of {d}", .{ self.queue_idx + 1, self.queue.items.len }) catch "";
+            self.infoLine(row0 + 0, col0, inner_w, "File:", ct[0..snap.channel_title.len], true);
+            self.infoLine(row0 + 1, col0, inner_w, "Folder:", if (slash) |i| rel[0..i] else "", false);
+            self.infoLine(row0 + 2, col0, inner_w, "Time:", pos, false);
+            self.infoLine(row0 + 3, col0, inner_w, "Queue:", q, false);
+            var vb: [16]u8 = undefined;
+            self.infoLine(row0 + 5, col0, inner_w, "Volume:", std.fmt.bufPrint(&vb, "{d}%", .{self.volume}) catch "?", false);
+            return;
+        }
 
         // Decide which channel to show.
         var show_idx: ?usize = null;

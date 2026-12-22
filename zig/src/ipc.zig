@@ -14,12 +14,21 @@
 //!   next / prev       → move channel selection
 //!   surf-next / surf-prev → move selection and play
 //!   viz next          → cycle visualizer pattern
+//!   file <path>       → play a local file (path relative to the music root;
+//!                       queues the rest of its folder) or a whole folder
+//!   pause             → pause / resume
+//!   track-next / track-prev → skip within the local-file queue
+//!   seek <seconds>    → seek the current local file
+//!   rescan            → rescan the music library
 //! Anything else gets "err unknown command".
 //!
 //! Also fronts the optional MQTT bridge (mqtt_bridge.zig, enabled by
-//! SOMA_MQTT_HOST), which feeds this same queue and reads the same status.
+//! SOMA_MQTT_HOST) and HTTP server (web.zig, SOMA_HTTP_PORT), which feed this
+//! same queue and read the same status.
 const std = @import("std");
 const mqtt_bridge = @import("mqtt_bridge.zig");
+const web = @import("web.zig");
+const library = @import("library.zig");
 
 pub const Command = union(enum) {
     vol_set: u8,
@@ -32,8 +41,14 @@ pub const Command = union(enum) {
     move: i32,
     surf: i32,
     viz_next,
+    file: Path,
+    pause_toggle,
+    track: i32,
+    seek_s: u32,
+    rescan,
 
     pub const PlayId = struct { buf: [64]u8, len: usize };
+    pub const Path = struct { buf: [1024]u8, len: usize };
 };
 
 pub const Server = struct {
@@ -41,8 +56,13 @@ pub const Server = struct {
     mtx: std.Io.Mutex = .init,
     io: std.Io = undefined,
     queue: std.ArrayList(Command) = .empty,
-    status_buf: [768]u8 = undefined,
+    status_buf: [2048]u8 = undefined,
     status_len: usize = 0,
+    /// JSON array of channels, published once they load (owned by alloc).
+    channels_json: []u8 = &.{},
+    /// Set by the App before start(); read by the web server.
+    lib: ?*library.Library = null,
+    headless: bool = false,
     path_buf: [108]u8 = undefined,
     path_len: usize = 0,
 
@@ -89,6 +109,7 @@ pub const Server = struct {
         const thread = try std.Thread.spawn(.{}, loop, .{ self, io, path });
         thread.detach();
         mqtt_bridge.start(self, alloc, io);
+        web.start(self, alloc, io);
     }
 
     /// Queue a command for the UI thread (socket and MQTT both land here).
@@ -123,6 +144,23 @@ pub const Server = struct {
         self.mtx.lockUncancelable(self.io);
         defer self.mtx.unlock(self.io);
         std.mem.swap(std.ArrayList(Command), &self.queue, out);
+    }
+
+    /// UI thread: publish the channel list JSON (copied).
+    pub fn publishChannels(self: *Server, json: []const u8) void {
+        const copy = self.alloc.dupe(u8, json) catch return;
+        self.mtx.lockUncancelable(self.io);
+        const old = self.channels_json;
+        self.channels_json = copy;
+        self.mtx.unlock(self.io);
+        self.alloc.free(old);
+    }
+
+    /// Copy of the channel list JSON, owned by the caller (`alloc`).
+    pub fn channelsSnapshot(self: *Server, alloc: std.mem.Allocator) ![]u8 {
+        self.mtx.lockUncancelable(self.io);
+        defer self.mtx.unlock(self.io);
+        return alloc.dupe(u8, self.channels_json);
     }
 
     /// UI thread: publish the latest status snapshot (JSON, one line).
@@ -185,6 +223,22 @@ pub const Server = struct {
         if (std.mem.eql(u8, line, "surf-next")) return .{ .surf = 1 };
         if (std.mem.eql(u8, line, "surf-prev")) return .{ .surf = -1 };
         if (std.mem.eql(u8, line, "viz next")) return .viz_next;
+        if (std.mem.eql(u8, line, "pause")) return .pause_toggle;
+        if (std.mem.eql(u8, line, "track-next")) return .{ .track = 1 };
+        if (std.mem.eql(u8, line, "track-prev")) return .{ .track = -1 };
+        if (std.mem.eql(u8, line, "rescan")) return .rescan;
+        if (std.mem.startsWith(u8, line, "seek ")) {
+            const v = std.fmt.parseInt(u32, std.mem.trim(u8, line[5..], " \t"), 10) catch return null;
+            return .{ .seek_s = v };
+        }
+        if (std.mem.eql(u8, line, "file") or std.mem.startsWith(u8, line, "file ")) {
+            const p = if (line.len > 5) std.mem.trim(u8, line[5..], " \t") else "";
+            if (p.len > 1024) return null;
+            var path: Command.Path = undefined;
+            @memcpy(path.buf[0..p.len], p);
+            path.len = p.len;
+            return .{ .file = path };
+        }
         if (std.mem.startsWith(u8, line, "play ")) {
             const id = std.mem.trim(u8, line[5..], " \t");
             if (id.len == 0 or id.len > 64) return null;
@@ -219,4 +273,7 @@ test "parseCommand" {
     const pid = Server.parseCommand("play groovesalad").?;
     try std.testing.expectEqualStrings("groovesalad", pid.play_id.buf[0..pid.play_id.len]);
     try std.testing.expect(Server.parseCommand("bogus") == null);
+    const f = Server.parseCommand("file Artist/Album/01 a.flac").?;
+    try std.testing.expectEqualStrings("Artist/Album/01 a.flac", f.file.buf[0..f.file.len]);
+    try std.testing.expectEqual(Command{ .seek_s = 90 }, Server.parseCommand("seek 90").?);
 }

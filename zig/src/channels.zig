@@ -10,6 +10,8 @@ pub const Channel = struct {
     dj: []const u8,
     listeners: []const u8,
     last_playing: []const u8,
+    /// Channel artwork URL (somafm.com).
+    image: []const u8,
     /// Playlist (.pls) URLs: mp3 format, highest quality.
     urls: [][]const u8,
 };
@@ -28,6 +30,8 @@ const JsonChannel = struct {
     dj: []const u8 = "",
     listeners: []const u8 = "?",
     lastPlaying: []const u8 = "",
+    image: []const u8 = "",
+    largeimage: []const u8 = "",
     playlists: []JsonPlaylist = &.{},
 };
 
@@ -100,6 +104,7 @@ pub fn fetchChannels(
             .dj = ch.dj,
             .listeners = ch.listeners,
             .last_playing = ch.lastPlaying,
+            .image = if (ch.largeimage.len > 0) ch.largeimage else ch.image,
             .urls = urls.items,
         });
     }

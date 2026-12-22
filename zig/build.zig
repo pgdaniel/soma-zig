@@ -30,6 +30,25 @@ pub fn build(b: *std.Build) void {
     mod.linkSystemLibrary("pthread", .{});
     mod.linkSystemLibrary("m", .{});
 
+    // The React web UI (../web, built by `npm run build` into a single
+    // self-contained index.html) is embedded in the binary so a deploy is
+    // one file. Without a build, a placeholder page is embedded instead.
+    const web_index = b.option([]const u8, "web-index", "Path to the built web UI (default ../web/dist/index.html)") orelse "../web/dist/index.html";
+    const web_files = b.addWriteFiles();
+    const have_web = if (std.Io.Dir.cwd().access(b.graph.io, b.pathFromRoot(web_index), .{})) |_| true else |_| false;
+    if (have_web) {
+        _ = web_files.addCopyFile(b.path(web_index), "index.html");
+    } else {
+        std.log.warn("web UI not built ({s} missing): embedding a placeholder. Run `npm ci && npm run build` in ../web.", .{web_index});
+        _ = web_files.add("index.html",
+            \\<!doctype html><meta charset="utf-8"><title>soma</title>
+            \\<p>The web UI wasn't built into this binary. Run <code>npm ci &amp;&amp; npm run build</code> in <code>web/</code>, then rebuild.
+            \\<p>API: <a href="/api/status">/api/status</a>, <a href="/api/channels">/api/channels</a>, <a href="/api/library">/api/library</a>, POST /api/cmd
+        );
+    }
+    const web_zig = web_files.add("web_assets.zig", "pub const index_html = @embedFile(\"index.html\");\n");
+    mod.addImport("web_assets", b.createModule(.{ .root_source_file = web_zig }));
+
     const exe = b.addExecutable(.{
         .name = "soma",
         .root_module = mod,
@@ -42,4 +61,8 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     const run_step = b.step("run", "Run the SomaFM TUI");
     run_step.dependOn(&run_cmd.step);
+
+    const tests = b.addTest(.{ .root_module = mod });
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 }
