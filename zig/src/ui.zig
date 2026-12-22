@@ -38,17 +38,21 @@ pub const App = struct {
     fullscreen_viz: bool = false,
 
     ipc: ipc.Server,
+    /// No terminal: skip the TUI entirely and only take commands from the
+    /// socket / MQTT / HTTP front ends (e.g. under systemd on a Pi).
+    headless: bool = false,
     pre_mute_volume: ?u8 = null,
 
     status_buf: [256]u8 = undefined,
     status_len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io) !*App {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, headless: bool) !*App {
         const self = try allocator.create(App);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .term = try tui.Term.init(allocator),
+            .headless = headless,
+            .term = if (headless) undefined else try tui.Term.init(allocator),
             .player = try Player.init(allocator, io),
             .client = .{ .allocator = allocator, .io = io },
             .channel_arena = std.heap.ArenaAllocator.init(allocator),
@@ -67,11 +71,12 @@ pub const App = struct {
         self.client.deinit();
         self.channel_arena.deinit();
         self.frame_arena.deinit();
-        self.term.deinit();
+        if (!self.headless) self.term.deinit();
         self.allocator.destroy(self);
     }
 
     pub fn run(self: *App) !void {
+        if (self.headless) return self.runHeadless();
         self.draw();
         self.loadChannels();
 
@@ -118,6 +123,33 @@ pub const App = struct {
         }
 
         self.player.stop();
+    }
+
+    /// Main loop without a terminal: apply queued commands and keep the
+    /// status snapshot fresh. Runs until the process is killed.
+    fn runHeadless(self: *App) !void {
+        std.debug.print("soma: running headless\n", .{});
+        self.publishStatus();
+        self.loadChannels();
+        if (self.channels.len == 0) {
+            // Network may not be up yet at boot; keep retrying.
+            while (self.channels.len == 0) {
+                std.debug.print("soma: {s}; retrying in 5s\n", .{self.status_buf[0..self.status_len]});
+                std.Io.sleep(self.io, .fromSeconds(5), .awake) catch {};
+                self.loadChannels();
+            }
+        }
+        std.debug.print("soma: {d} channels loaded\n", .{self.channels.len});
+
+        var ipc_cmds: std.ArrayList(ipc.Command) = .empty;
+        defer ipc_cmds.deinit(self.allocator);
+        while (true) {
+            self.ipc.drain(&ipc_cmds);
+            for (ipc_cmds.items) |cmd| self.applyCommand(cmd);
+            ipc_cmds.clearRetainingCapacity();
+            self.publishStatus();
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch {};
+        }
     }
 
     // --------------------------------------------------------------
@@ -361,6 +393,7 @@ pub const App = struct {
     // Layout
     // --------------------------------------------------------------
     fn listViewHeight(self: *App) usize {
+        if (self.headless) return 1;
         const s = self.term.size();
         const h: usize = if (s.rows > HEADER_H + 1) s.rows - HEADER_H - 1 else 1;
         return if (h > 2) h - 2 else 1;
@@ -410,6 +443,7 @@ pub const App = struct {
     // Drawing
     // --------------------------------------------------------------
     fn draw(self: *App) void {
+        if (self.headless) return;
         const term = &self.term;
         term.begin();
         if (self.fullscreen_viz) {
