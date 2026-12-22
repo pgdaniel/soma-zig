@@ -20,6 +20,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // miniaudio's API as a Zig module (`@import("miniaudio")`).
+    const ma_c = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/miniaudio.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("miniaudio", ma_c.createModule());
+
     mod.addIncludePath(b.path("vendor"));
     mod.addCSourceFile(.{
         .file = b.path("vendor/miniaudio_impl.c"),
@@ -36,9 +44,9 @@ pub fn build(b: *std.Build) void {
     const web_index = b.option([]const u8, "web-index", "Path to the built web UI (default ../web/dist/index.html)") orelse "../web/dist/index.html";
     const web_files = b.addWriteFiles();
     const web_abs = std.fs.path.isAbsolute(web_index);
-    const web_src: std.Build.LazyPath = if (web_abs) .{ .cwd_relative = web_index } else b.path(web_index);
-    const web_check = if (web_abs) web_index else b.pathFromRoot(web_index);
-    const have_web = if (std.Io.Dir.cwd().access(b.graph.io, web_check, .{})) |_| true else |_| false;
+    const web_src: std.Build.LazyPath = if (web_abs) b.graph.cwdRelativePath(web_index) else b.path(web_index);
+    const web_root: std.Build.Cache.Path = if (web_abs) .cwd() else b.root;
+    const have_web = if (web_root.access(b.graph.io, web_index, .{})) |_| true else |_| false;
     if (have_web) {
         _ = web_files.addCopyFile(web_src, "index.html");
     } else {
@@ -61,7 +69,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the SomaFM TUI");
     run_step.dependOn(&run_cmd.step);
 

@@ -2,9 +2,7 @@ const std = @import("std");
 const ring_mod = @import("ring.zig");
 const channels = @import("channels.zig");
 
-const c = @cImport({
-    @cInclude("miniaudio.h");
-});
+const c = @import("miniaudio");
 
 const Atomic = std.atomic.Value;
 const ByteRing = ring_mod.Ring(u8);
@@ -31,7 +29,7 @@ pub const Player = struct {
     /// mono, for the visualizer to analyze. Written from the real-time
     /// audio callback, read from the UI thread — guarded by viz_mutex.
     viz_mutex: std.Io.Mutex = .init,
-    viz_ring: [VIZ_WINDOW]f32 = [_]f32{0} ** VIZ_WINDOW,
+    viz_ring: [VIZ_WINDOW]f32 = @splat(0),
     viz_write: usize = 0,
     viz_filled: bool = false,
 

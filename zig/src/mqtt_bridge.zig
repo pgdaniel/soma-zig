@@ -78,14 +78,14 @@ const Bridge = struct {
 
     fn stateLoop(self: *Bridge) void {
         var last: [n_fields][field_len]u8 = undefined;
-        var last_len: [n_fields]usize = .{std.math.maxInt(usize)} ** n_fields;
+        var last_len: [n_fields]usize = @splat(std.math.maxInt(usize));
         var ticks: u32 = 0;
         while (true) {
             std.Io.sleep(self.io, .fromMilliseconds(500), .awake) catch {};
             ticks +%= 1;
             if (ticks % 40 == 0) self.session.ping(); // every ~20 s; we advertise 60
             if (!self.up.load(.acquire)) continue;
-            if (self.republish.swap(false, .acq_rel)) last_len = .{std.math.maxInt(usize)} ** n_fields;
+            if (self.republish.swap(false, .acq_rel)) last_len = @splat(std.math.maxInt(usize));
 
             var snap_buf: [2048]u8 = undefined;
             const snap = self.server.statusSnapshot(&snap_buf);
