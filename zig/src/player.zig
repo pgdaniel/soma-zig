@@ -591,7 +591,7 @@ pub const Player = struct {
         var context: c.ma_context = undefined;
         if (c.ma_context_init(null, 0, null, &context) != c.MA_SUCCESS) return error.DeviceInitFailed;
         defer _ = c.ma_context_uninit(&context);
-        try openDevice(&context, &device_config, &device);
+        try self.openDevice(&context, &device_config, &device);
         defer c.ma_device_uninit(&device);
         if (self.eq) |store| {
             var name: [256]u8 = undefined;
@@ -662,7 +662,12 @@ pub const Player = struct {
     /// device that opens. The fallback matters on a headless Pi, where the
     /// default can be a disconnected HDMI port (or a PipeWire session the
     /// service can't reach) while a DAC sits idle.
-    fn openDevice(ctx: *c.ma_context, cfg: *c.ma_device_config, dev: *c.ma_device) !void {
+    ///
+    /// A named device that exists but is busy (AirPlay's shairport-sync
+    /// shares it, and may still be letting go) is retried for a few seconds
+    /// and never swapped for another output: falling back to, say, the Pi's
+    /// headphone jack plays into nothing.
+    fn openDevice(self: *Player, ctx: *c.ma_context, cfg: *c.ma_device_config, dev: *c.ma_device) !void {
         var infos: [*c]c.ma_device_info = null;
         var count: c.ma_uint32 = 0;
         const have_list = c.ma_context_get_devices(ctx, &infos, &count, null, null) == c.MA_SUCCESS;
@@ -670,13 +675,28 @@ pub const Player = struct {
         if (std.c.getenv("SOMA_AUDIO_DEVICE")) |want_z| {
             const want = std.mem.sliceTo(want_z, 0);
             if (want.len > 0 and have_list) {
-                for (infos[0..count]) |*info| {
-                    const name = std.mem.sliceTo(&info.name, 0);
-                    if (std.ascii.findIgnoreCase(name, want) == null) continue;
-                    cfg.playback.pDeviceID = &info.id;
-                    if (c.ma_device_init(ctx, cfg, dev) == c.MA_SUCCESS) return;
+                var found = false;
+                var attempt: usize = 0;
+                while (attempt < 24) : (attempt += 1) {
+                    for (infos[0..count]) |*info| {
+                        const name = std.mem.sliceTo(&info.name, 0);
+                        if (std.ascii.findIgnoreCase(name, want) == null) continue;
+                        found = true;
+                        cfg.playback.pDeviceID = &info.id;
+                        if (c.ma_device_init(ctx, cfg, dev) == c.MA_SUCCESS) {
+                            if (attempt > 0) self.setMessage("");
+                            return;
+                        }
+                    }
+                    if (!found or self.pcm_ring.isAborted()) break;
+                    if (attempt == 0) self.setMessage("Waiting for the audio device (in use by AirPlay?)");
+                    std.Io.sleep(self.io, .fromMilliseconds(250), .awake) catch {};
                 }
-                std.debug.print("soma: no audio device matching \"{s}\" would open; trying the default\n", .{want});
+                if (found) {
+                    std.debug.print("soma: audio device matching \"{s}\" is busy\n", .{want});
+                    return error.AudioDeviceBusy;
+                }
+                std.debug.print("soma: no audio device matches \"{s}\"; trying the default\n", .{want});
             }
         }
 
