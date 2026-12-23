@@ -481,6 +481,10 @@ const PRESETS: { name: string; gains: number[]; preamp: number }[] = [
   { name: "Loudness", gains: [5, 4, 2, 0, -1, -1, 0, 1, 3, 4], preamp: -4 },
   { name: "Vocal", gains: [-2, -2, -1, 0, 2, 3, 3, 2, 0, -1], preamp: -3 },
   { name: "Small speaker", gains: [-6, -4, 0, 2, 2, 1, 0, 1, 2, 2], preamp: -2 },
+  // Sony SS-CS5M2 (13 cm woofer, rolls off ~55 Hz; bright tweeter) tuned for
+  // The Weeknd: bass where the woofer can play it, less box, vocal presence,
+  // tamer hi-hats.
+  { name: "SS-CS5 · Weeknd", gains: [1, 4.5, 2.5, -1, -1.5, 0, 1.5, 0.5, -1.5, 0.5], preamp: -4.5 },
 ];
 
 function hz(f: number) {
