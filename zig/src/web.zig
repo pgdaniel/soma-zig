@@ -207,6 +207,17 @@ fn notFound(req: *std.http.Server.Request) !void {
     return req.respond("not found\n", .{ .status = .not_found, .extra_headers = &text_headers });
 }
 
+/// Read a small request body into `buf`, trimmed.
+fn readBody(req: *std.http.Server.Request, buf: []u8) error{ TooLarge, ReadFailed }![]const u8 {
+    const len = req.head.content_length orelse 0;
+    if (len > buf.len) return error.TooLarge;
+    var tbuf: [256]u8 = undefined;
+    const body_reader = req.readerExpectContinue(&tbuf) catch return error.ReadFailed;
+    const n: usize = @intCast(len);
+    body_reader.readSliceAll(buf[0..n]) catch return error.ReadFailed;
+    return std.mem.trim(u8, buf[0..n], " \t\r\n");
+}
+
 fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
     const target = req.head.target;
     const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
@@ -267,23 +278,32 @@ fn handle(ctx: *Ctx, req: *std.http.Server.Request) !void {
         } });
     }
 
+    if (std.mem.eql(u8, path, "/api/eq")) {
+        const store = ctx.server.eq orelse return notFound(req);
+        if (method == .POST) {
+            var body_buf: [512]u8 = undefined;
+            const line = readBody(req, &body_buf) catch |err| switch (err) {
+                error.TooLarge => return req.respond("err body too large\n", .{ .status = .payload_too_large, .extra_headers = &text_headers, .keep_alive = false }),
+                else => return err,
+            };
+            store.apply(line) catch
+                return req.respond("err usage: band <0-9> <dB> | bands <dB x10> | preamp <dB> | on | off | reset\n", .{ .status = .bad_request, .extra_headers = &text_headers });
+        }
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        store.writeJson(&w) catch return req.respond("{}", .{ .status = .internal_server_error, .extra_headers = &json_headers });
+        return req.respond(w.buffered(), .{ .extra_headers = &json_headers });
+    }
+
     if (std.mem.eql(u8, path, "/api/cmd")) {
         if (method != .POST) {
             return req.respond("err use POST\n", .{ .status = .method_not_allowed, .extra_headers = &text_headers });
         }
         var body_buf: [1100]u8 = undefined;
-        var line: []const u8 = "";
-        {
-            const len = req.head.content_length orelse 0;
-            if (len > body_buf.len) {
-                return req.respond("err body too large\n", .{ .status = .payload_too_large, .extra_headers = &text_headers, .keep_alive = false });
-            }
-            var tbuf: [256]u8 = undefined;
-            const body_reader = req.readerExpectContinue(&tbuf) catch return error.ReadFailed;
-            const n: usize = @intCast(len);
-            body_reader.readSliceAll(body_buf[0..n]) catch return error.ReadFailed;
-            line = std.mem.trim(u8, body_buf[0..n], " \t\r\n");
-        }
+        const line = readBody(req, &body_buf) catch |err| switch (err) {
+            error.TooLarge => return req.respond("err body too large\n", .{ .status = .payload_too_large, .extra_headers = &text_headers, .keep_alive = false }),
+            else => return err,
+        };
         const cmd = ipc.Server.parseCommand(line) orelse
             return req.respond("err unknown command\n", .{ .status = .bad_request, .extra_headers = &text_headers });
         ctx.server.enqueue(cmd);

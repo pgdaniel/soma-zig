@@ -29,6 +29,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 test {
     _ = @import("tags.zig");
+    _ = @import("eq.zig");
     _ = @import("library.zig");
     _ = @import("ipc.zig");
 }

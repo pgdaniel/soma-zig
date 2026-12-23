@@ -29,6 +29,7 @@ const std = @import("std");
 const mqtt_bridge = @import("mqtt_bridge.zig");
 const web = @import("web.zig");
 const library = @import("library.zig");
+const eq_mod = @import("eq.zig");
 
 pub const Command = union(enum) {
     vol_set: u8,
@@ -62,6 +63,7 @@ pub const Server = struct {
     channels_json: []u8 = &.{},
     /// Set by the App before start(); read by the web server.
     lib: ?*library.Library = null,
+    eq: ?*eq_mod.Store = null,
     headless: bool = false,
     path_buf: [108]u8 = undefined,
     path_len: usize = 0,

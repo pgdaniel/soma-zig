@@ -1,6 +1,7 @@
 const std = @import("std");
 const ring_mod = @import("ring.zig");
 const channels = @import("channels.zig");
+const eq_mod = @import("eq.zig");
 
 const c = @import("miniaudio");
 
@@ -40,6 +41,11 @@ pub const Player = struct {
     /// so the UI thread can retarget volume changes safely.
     device_mutex: std.Io.Mutex = .init,
     device: ?*c.ma_device = null,
+
+    /// Per-device EQ settings (owned by the App); null = no EQ.
+    eq: ?*eq_mod.Store = null,
+    /// Audio-callback-owned filter state.
+    eq_filter: eq_mod.Filter(CHANNELS) = .{},
 
     state_mutex: std.Io.Mutex = .init,
     playing: bool = false,
@@ -490,6 +496,10 @@ pub const Player = struct {
         const out: [*]f32 = @ptrCast(@alignCast(output.?));
         const n = self.pcm_ring.popTry(out[0..total]);
         if (n < total) @memset(out[n..total], 0); // underrun: silence
+        if (self.eq) |store| {
+            self.eq_filter.sync(store, SAMPLE_RATE);
+            self.eq_filter.process(out[0..n]);
+        }
         _ = self.played_frames.fetchAdd(n / CHANNELS, .monotonic);
         self.captureViz(out[0..total]);
     }
@@ -583,6 +593,13 @@ pub const Player = struct {
         defer _ = c.ma_context_uninit(&context);
         try openDevice(&context, &device_config, &device);
         defer c.ma_device_uninit(&device);
+        if (self.eq) |store| {
+            var name: [256]u8 = undefined;
+            var len: usize = 0;
+            if (c.ma_device_get_name(&device, c.ma_device_type_playback, &name, name.len, &len) != c.MA_SUCCESS) len = 0;
+            store.deviceOpened(name[0..@min(len, name.len)]);
+            self.eq_filter.reset(); // the callback isn't running yet
+        }
 
         {
             self.device_mutex.lockUncancelable(self.io);

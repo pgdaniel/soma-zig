@@ -40,6 +40,7 @@ Environment:
 | `SOMA_HTTP_ADDR` | `0.0.0.0` | bind address |
 | `SOMA_MUSIC_DIR` | `~/Music` | local music root |
 | `SOMA_AUDIO_DEVICE` | default, then first that opens | output device, by name substring (e.g. `hifiberry`) |
+| `SOMA_EQ_FILE` | `~/.config/soma/eq.json` | where per-device EQ settings are saved |
 | `SOMA_MQTT_HOST` … | off | MQTT bridge, see `zig/src/mqtt_bridge.zig` |
 
 ## Control
@@ -75,6 +76,8 @@ HTTP API (no auth; meant for your own network):
 | `GET /api/library` | `{root, files: [{path, title, artist, album, track}], scanning}` |
 | `GET /api/cover?file=<path>` | cover art for a library file |
 | `POST /api/cmd` | body is one command line (above); `ok` or 400 `err …` |
+| `GET /api/eq` | 10-band EQ of the current output device: `{device, enabled, preamp, freqs, gains, devices}` |
+| `POST /api/eq` | `band <0-9> <dB>`, `bands <dB ×10>`, `preamp <dB>`, `on`, `off` or `reset` (±12 dB); returns the new EQ |
 
 ```sh
 curl -N http://pi.local:6680/api/events   # watch changes live

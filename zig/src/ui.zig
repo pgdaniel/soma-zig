@@ -5,6 +5,7 @@ const player_mod = @import("player.zig");
 const visualizer = @import("visualizer.zig");
 const ipc = @import("ipc.zig");
 const library = @import("library.zig");
+const eq_mod = @import("eq.zig");
 
 const Channel = channels_mod.Channel;
 const Player = player_mod.Player;
@@ -51,6 +52,7 @@ pub const App = struct {
     /// by `allocator`) built from it. queue_idx is the current track while
     /// playing_file is set.
     library: library.Library,
+    eq: eq_mod.Store = undefined,
     queue: std.ArrayList([]const u8) = .empty,
     queue_idx: usize = 0,
     playing_file: bool = false,
@@ -74,6 +76,9 @@ pub const App = struct {
         };
         self.setStatus("Loading SomaFM channels...");
         self.ipc.lib = &self.library;
+        self.eq.init(allocator, io);
+        self.player.eq = &self.eq;
+        self.ipc.eq = &self.eq;
         self.library.rescan();
         self.ipc.start(allocator, io) catch {};
         return self;
