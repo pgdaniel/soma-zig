@@ -120,6 +120,16 @@ overrides like `SOMA_MUSIC_DIR=/mnt/usb/music` in `/etc/default/soma`. Logs:
 `journalctl -u soma@pi -f`. For 32-bit Raspberry Pi OS, set
 `TARGET=arm-linux-gnueabihf.2.36`.
 
+**AirPlay (stream from an iPhone).** `AIRPLAY=1 deploy/deploy.sh …` installs
+Debian's `shairport-sync` and points it at the same card as soma (the one
+`SOMA_AUDIO_DEVICE` names). The Pi then shows up in the iPhone's AirPlay menu
+as "Soma <hostname>" (`AIRPLAY_NAME` changes it). Only one of them can hold
+the card, so `deploy/airplay/soma-airplay-hook` stops soma when an AirPlay
+session starts and resumes the station or track (at its old position) when
+it ends. AirPlay volume is software-only and leaves soma's level alone.
+Playing something in soma during an AirPlay session doesn't stop AirPlay:
+disconnect the phone first.
+
 **Pirate Audio screen.** On a Pimoroni Pirate Audio board, the deploy also
 installs `soma-display@<user>` (`deploy/display/soma-display.py`). It shows
 cover art or channel artwork with the title, artist and album, a progress

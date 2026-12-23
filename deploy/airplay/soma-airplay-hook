@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""shairport-sync session hook: hand the sound card between soma and AirPlay.
+
+  begin  remember what soma is playing, then stop it (frees the ALSA device)
+  end    resume what was playing before AirPlay took over
+"""
+import json, os, sys, time, urllib.request
+
+SOMA = os.environ.get("SOMA_URL", "http://127.0.0.1:6680")
+STATE = "/tmp/soma-airplay-state.json"
+
+
+def cmd(line):
+    req = urllib.request.Request(SOMA + "/api/cmd", data=line.encode(), method="POST")
+    urllib.request.urlopen(req, timeout=3).read()
+
+
+def status():
+    with urllib.request.urlopen(SOMA + "/api/status", timeout=3) as r:
+        return json.load(r)
+
+
+def begin():
+    try:
+        st = status()
+    except OSError:
+        return
+    if st.get("playing") and not st.get("paused"):
+        with open(STATE, "w") as f:
+            json.dump(st, f)
+    cmd("stop")
+    # Wait for soma to release the device before shairport-sync opens it.
+    for _ in range(30):
+        try:
+            if not status().get("playing"):
+                break
+        except OSError:
+            break
+        time.sleep(0.1)
+
+
+def end():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+        os.unlink(STATE)
+    except (OSError, ValueError):
+        return
+    time.sleep(1)  # let shairport-sync close the device
+    try:
+        if st.get("source") == "file" and st.get("file"):
+            cmd("file " + st["file"])
+            pos = int(st.get("position_ms") or 0) // 1000
+            if pos > 5:
+                time.sleep(0.5)
+                cmd("seek %d" % pos)
+        elif st.get("channel_id"):
+            cmd("play " + st["channel_id"])
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    {"begin": begin, "end": end}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: None)()
