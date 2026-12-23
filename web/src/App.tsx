@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cmd, coverUrl, getChannels, getLibrary, getStatus, type Channel, type Library, type Status, type Track } from "./api";
+import {
+  cmd,
+  coverUrl,
+  eqCmd,
+  getChannels,
+  getEq,
+  getLibrary,
+  getStatus,
+  type Channel,
+  type Eq,
+  type Library,
+  type Status,
+  type Track,
+} from "./api";
 
-type Tab = "radio" | "library";
+type Tab = "radio" | "library" | "eq";
 
 export function App() {
   const [tab, setTab] = useState<Tab>(() => (localStorage.getItem("soma.tab") as Tab) || "radio");
@@ -90,6 +103,9 @@ export function App() {
           <button className={tab === "library" ? "on" : ""} onClick={() => setTab("library")}>
             Library
           </button>
+          <button className={tab === "eq" ? "on" : ""} onClick={() => setTab("eq")}>
+            EQ
+          </button>
         </nav>
         <div className={`conn ${online ? "ok" : "bad"}`} title={online ? "Connected" : "Can't reach soma"} />
       </header>
@@ -97,6 +113,8 @@ export function App() {
       <main className="content">
         {tab === "radio" ? (
           <RadioView channels={channels} status={status} send={send} />
+        ) : tab === "eq" ? (
+          <EqView />
         ) : (
           <LibraryView library={library} status={status} send={send} onRescan={() => send("rescan").then(() => setTimeout(loadLibrary, 300))} />
         )}
@@ -450,6 +468,210 @@ function Volume({ value, send }: { value: number; send: (l: string) => void }) {
       />
       <span className="vol-n">{v}</span>
     </div>
+  );
+}
+
+// ------------------------------------------------------------------
+// Equalizer
+// ------------------------------------------------------------------
+const PRESETS: { name: string; gains: number[]; preamp: number }[] = [
+  { name: "Flat", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], preamp: 0 },
+  { name: "Bass", gains: [6, 5, 4, 2, 0, 0, 0, 0, 0, 0], preamp: -5 },
+  { name: "Treble", gains: [0, 0, 0, 0, 0, 0, 1, 3, 5, 6], preamp: -5 },
+  { name: "Loudness", gains: [5, 4, 2, 0, -1, -1, 0, 1, 3, 4], preamp: -4 },
+  { name: "Vocal", gains: [-2, -2, -1, 0, 2, 3, 3, 2, 0, -1], preamp: -3 },
+  { name: "Small speaker", gains: [-6, -4, 0, 2, 2, 1, 0, 1, 2, 2], preamp: -2 },
+];
+
+function hz(f: number) {
+  return f >= 1000 ? `${f / 1000}k` : String(f);
+}
+
+function db(v: number) {
+  return `${v > 0 ? "+" : ""}${v.toFixed(1)}`;
+}
+
+function EqView() {
+  const [eq, setEq] = useState<Eq | null>(null);
+  const [err, setErr] = useState("");
+  // Band being dragged: shown locally, sent at most every 80 ms.
+  const pending = useRef<Map<string, string>>(new Map());
+  const timer = useRef<number | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setEq(await getEq());
+      setErr("");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+  useEffect(() => {
+    load();
+    // The device can change under us (e.g. SOMA_AUDIO_DEVICE fallback).
+    const t = setInterval(() => pending.current.size === 0 && timer.current === null && load(), 5000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const flush = useCallback(async () => {
+    timer.current = null;
+    const lines = [...pending.current.values()];
+    pending.current.clear();
+    for (const line of lines) {
+      try {
+        setEq(await eqCmd(line));
+        setErr("");
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }, []);
+
+  // `key` collapses repeated edits of one control into the latest value.
+  const send = (key: string, line: string, now = false) => {
+    pending.current.set(key, line);
+    if (now) {
+      if (timer.current !== null) clearTimeout(timer.current);
+      flush();
+    } else if (timer.current === null) {
+      timer.current = window.setTimeout(flush, 80);
+    }
+  };
+
+  if (!eq) return <Empty>{err ? `Can't load the equalizer: ${err}` : "Loading…"}</Empty>;
+
+  const max = eq.max_db;
+  const setBand = (i: number, v: number) => {
+    setEq({ ...eq, gains: eq.gains.map((g, j) => (j === i ? v : g)) });
+    send(`band ${i}`, `band ${i} ${v}`);
+  };
+  const setPreamp = (v: number) => {
+    setEq({ ...eq, preamp: v });
+    send("preamp", `preamp ${v}`);
+  };
+  const applyPreset = (p: (typeof PRESETS)[number]) => {
+    setEq({ ...eq, gains: p.gains, preamp: p.preamp, enabled: true });
+    send("bands", `bands ${p.gains.join(" ")}`, true);
+    send("preamp", `preamp ${p.preamp}`, true);
+    if (!eq.enabled) send("on", "on", true);
+  };
+  const active = PRESETS.find((p) => p.preamp === eq.preamp && p.gains.every((g, i) => g === eq.gains[i]));
+
+  return (
+    <div className={`eq ${eq.enabled ? "" : "off"}`}>
+      <div className="eq-head">
+        <div className="eq-dev">
+          <div className="eq-label">Output device</div>
+          <div className="eq-name">{eq.device || "Not opened yet — play something"}</div>
+        </div>
+        <button
+          className={`eq-toggle ${eq.enabled ? "on" : ""}`}
+          onClick={() => {
+            setEq({ ...eq, enabled: !eq.enabled });
+            send("on", eq.enabled ? "off" : "on", true);
+          }}
+        >
+          {eq.enabled ? "On" : "Off"}
+        </button>
+      </div>
+
+      <EqCurve eq={eq} />
+
+      <div className="eq-presets">
+        {PRESETS.map((p) => (
+          <button key={p.name} className={active === p ? "on" : ""} onClick={() => applyPreset(p)}>
+            {p.name}
+          </button>
+        ))}
+      </div>
+
+      <div className="eq-bands">
+        <EqSlider label="Preamp" value={eq.preamp} max={max} onChange={setPreamp} />
+        {eq.freqs.map((f, i) => (
+          <EqSlider key={f} label={`${hz(f)} Hz`} value={eq.gains[i]} max={max} onChange={(v) => setBand(i, v)} />
+        ))}
+      </div>
+
+      <p className="eq-note">
+        Saved per output device on the player. Lower the preamp if boosted bands distort. AirPlay audio doesn't go through
+        this EQ.
+      </p>
+      {err && <div className="eq-err">{err}</div>}
+    </div>
+  );
+}
+
+function EqSlider({ label, value, max, onChange }: { label: string; value: number; max: number; onChange: (v: number) => void }) {
+  // Fill from the 0 dB centre to the thumb.
+  const pct = ((value + max) / (2 * max)) * 100;
+  const lo = Math.min(50, pct);
+  const hi = Math.max(50, pct);
+  return (
+    <div className="eq-band">
+      <span className="eq-f">{label}</span>
+      <input
+        type="range"
+        min={-max}
+        max={max}
+        step={0.5}
+        value={value}
+        style={{
+          background: `linear-gradient(to right, var(--line) ${lo}%, var(--accent) ${lo}% ${hi}%, var(--line) ${hi}%)`,
+        }}
+        onChange={(e) => onChange(Number(e.target.value))}
+        onDoubleClick={() => onChange(0)}
+      />
+      <span className="eq-v">{db(value)}</span>
+    </div>
+  );
+}
+
+/** Frequency response of the peaking-filter cascade (same maths as eq.zig). */
+function EqCurve({ eq }: { eq: Eq }) {
+  const W = 600;
+  const H = 120;
+  const fs = 44100;
+  const fmin = 20;
+  const fmax = 20000;
+  const range = eq.max_db + 3;
+  const coefs = eq.gains.map((g, i) => {
+    if (g === 0) return null;
+    const A = Math.pow(10, g / 40);
+    const w0 = (2 * Math.PI * eq.freqs[i]) / fs;
+    const alpha = Math.sin(w0) / (2 * 1.41);
+    const cw = Math.cos(w0);
+    const a0 = 1 + alpha / A;
+    return [(1 + alpha * A) / a0, (-2 * cw) / a0, (1 - alpha * A) / a0, (-2 * cw) / a0, (1 - alpha / A) / a0];
+  });
+  const pts: string[] = [];
+  for (let x = 0; x <= W; x += 4) {
+    const f = fmin * Math.pow(fmax / fmin, x / W);
+    const w = (2 * Math.PI * f) / fs;
+    let dbv = eq.enabled ? eq.preamp : 0;
+    if (eq.enabled) {
+      for (const c of coefs) {
+        if (!c) continue;
+        const [b0, b1, b2, a1, a2] = c;
+        // |H(e^jw)|^2 for a biquad.
+        const re = (k0: number, k1: number, k2: number) => k0 + k1 * Math.cos(w) + k2 * Math.cos(2 * w);
+        const im = (k1: number, k2: number) => -(k1 * Math.sin(w) + k2 * Math.sin(2 * w));
+        const num = re(b0, b1, b2) ** 2 + im(b1, b2) ** 2;
+        const den = re(1, a1, a2) ** 2 + im(a1, a2) ** 2;
+        dbv += 10 * Math.log10(num / den);
+      }
+    }
+    const y = H / 2 - (Math.max(-range, Math.min(range, dbv)) / range) * (H / 2 - 4);
+    pts.push(`${x},${y.toFixed(1)}`);
+  }
+  const gx = (f: number) => (Math.log(f / fmin) / Math.log(fmax / fmin)) * W;
+  return (
+    <svg className="eq-curve" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+      {[100, 1000, 10000].map((f) => (
+        <line key={f} x1={gx(f)} x2={gx(f)} y1={0} y2={H} className="grid" />
+      ))}
+      <line x1={0} x2={W} y1={H / 2} y2={H / 2} className="zero" />
+      <polyline points={pts.join(" ")} className="resp" />
+    </svg>
   );
 }
 

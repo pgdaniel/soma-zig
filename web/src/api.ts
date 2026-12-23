@@ -51,3 +51,23 @@ export async function cmd(line: string): Promise<void> {
   const res = await fetch("/api/cmd", { method: "POST", body: line });
   if (!res.ok) throw new Error((await res.text()).trim());
 }
+
+/** Equalizer for the output device soma last opened (zig/src/eq.zig). */
+export type Eq = {
+  device: string;
+  enabled: boolean;
+  preamp: number;
+  max_db: number;
+  freqs: number[];
+  gains: number[];
+  devices: string[];
+};
+
+export const getEq = () => getJson<Eq>("/api/eq");
+
+/** Edit the EQ: `band <i> <dB>`, `bands <dB x10>`, `preamp <dB>`, `on`, `off`, `reset`. */
+export async function eqCmd(line: string): Promise<Eq> {
+  const res = await fetch("/api/eq", { method: "POST", body: line });
+  if (!res.ok) throw new Error((await res.text()).trim());
+  return res.json() as Promise<Eq>;
+}
